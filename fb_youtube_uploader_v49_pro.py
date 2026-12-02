@@ -1,6 +1,6 @@
 """
 ╔══════════════════════════════════════════════════════════════╗
-║   FB → YouTube Uploader  v4.49.31 PRO — Reliable Core      ║
+║   FB → YouTube Uploader  v4.49.32 PRO — Reliable Core      ║
 ║   سجل رفع آمن • سحب أوضح • إعدادات اعتماديات موحّدة         ║
 ╚══════════════════════════════════════════════════════════════╝
 """
@@ -11,9 +11,13 @@ from dependency_check import missing_runtime_dependencies
 def _check_dependencies():
     missing = missing_runtime_dependencies()
     if missing:
-        print("حزم ناقصة أو غير قابلة للاستيراد: " + ", ".join(missing))
-        print("الحل: شغّل setup.bat (ويندوز) أو ./setup.sh، ثم أعد التشغيل.")
-        print("أو ثبّتها يدوياً داخل البيئة الافتراضية عبر ملف requirements-lock.txt.")
+        print("حزم ناقصة أو غير مكتملة: " + ", ".join(missing))
+        import sys as _sys
+        if getattr(_sys, "frozen", False):
+            print("الحل: أعد تثبيت أحدث إصدار من حزمة facbock.yo ثم أعد التشغيل.")
+        else:
+            print("الحل: شغّل setup.bat (Windows) أو ./setup.sh، ثم أعد التشغيل.")
+            print("أو أعد تثبيتها داخل البيئة الافتراضية من requirements-lock.txt.")
         raise SystemExit(2)
 
 
@@ -1625,7 +1629,15 @@ def init_driver(headless=True, log_cb=None):
     except Exception as e:
         logging.error("Driver init error: %s", e)
         if log_cb:
-            log_cb(f"فشل تشغيل المتصفح: {e}")
+            detail = str(e)
+            if isinstance(e, ModuleNotFoundError) and getattr(e, "name", "") == (
+                "selenium.webdriver.chrome.webdriver"
+            ):
+                detail = (
+                    "وحدة Chrome في Selenium غير موجودة أو لم تُضمّن في الحزمة؛ "
+                    "أعد تثبيت أحدث إصدار، أو ثبّت الاعتماديات من requirements-lock.txt."
+                )
+            log_cb(f"فشل تشغيل المتصفح: {detail}")
         return None
 
 def _extract_article_hint(driver, el):

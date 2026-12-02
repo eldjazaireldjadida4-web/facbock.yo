@@ -11,6 +11,7 @@ RUNTIME_IMPORTS = (
     ("bidi.algorithm", "python-bidi"),
     ("yt_dlp", "yt-dlp"),
     ("selenium", "selenium"),
+    ("selenium.webdriver.chrome.webdriver", "selenium"),
     ("googleapiclient", "google-api-python-client"),
     ("google_auth_oauthlib", "google-auth-oauthlib"),
     ("google.auth", "google-auth"),

@@ -2,9 +2,15 @@
 
 [![CI](https://github.com/eldjazaireldjadida4-web/facbock.yo/actions/workflows/ci.yml/badge.svg)](https://github.com/eldjazaireldjadida4-web/facbock.yo/actions/workflows/ci.yml)
 
-أداة مكتبية مكتوبة بـPython لإدارة مراجعة مقاطع Facebook ونشرها على YouTube، مع فحص مسبق، ومتابعة سجلّ الحقوق، وإعادة المحاولة. إصدار التطوير الحالي: **4.49.31**.
+أداة مكتبية مكتوبة بـPython لإدارة مراجعة مقاطع Facebook ونشرها على YouTube، مع فحص مسبق، ومتابعة سجلّ الحقوق، وإعادة المحاولة. إصدار التطوير الحالي: **4.49.32**.
 
 سجل الإصدارات: `CHANGELOG.md`. كل دفع إلى `main` يشغّل الاختبارات و`ruff` و`compileall` و`pip check` و`pip-audit` على Ubuntu وWindows مع Python 3.11 و3.12 و3.14 عبر GitHub Actions (`.github/workflows/ci.yml`).
+
+### إصلاح تشغيل Selenium Chrome — 4.49.32
+
+- وحدة `selenium.webdriver.chrome.webdriver` أصبحت استيراداً مخفياً صريحاً في PyInstaller؛ فشل تضمينها كان يمنع بدء Chrome في بعض الحزم.
+- فحص التطبيق و`doctor` يتحققان من الوحدة الفرعية المطلوبة ويعرضان توجيهاً مناسباً لإعادة تثبيت التطبيق أو اعتماديات المصدر.
+- الاختبارات تغطي الاستيراد الديناميكي ورسائل الإصلاح دون الحاجة إلى Chrome فعلي.
 
 ### حزمة التثبيت — 4.49.26
 
