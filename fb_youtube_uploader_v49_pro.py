@@ -1,6 +1,6 @@
 """
 ╔══════════════════════════════════════════════════════════════╗
-║   FB → YouTube Uploader  v4.49.33 PRO — Reliable Core      ║
+║   FB → YouTube Uploader  v4.49.34 PRO — Reliable Core      ║
 ║   سجل رفع آمن • سحب أوضح • إعدادات اعتماديات موحّدة         ║
 ╚══════════════════════════════════════════════════════════════╝
 """
@@ -58,6 +58,13 @@ from source_diagnostics import (
     clean_source_status_record,
     diagnose_source_status,
     source_health_counts,
+)
+from source_health_history import (
+    FAILURE_ALERT_THRESHOLD,
+    clean_source_health_history,
+    record_source_health_check,
+    should_alert_on_failure_streak,
+    summarize_source_health,
 )
 from media_processing import (
     LOGO_POSITIONS,
@@ -257,6 +264,7 @@ PAGES_FILE          = _app_path("pages.json")
 ACCOUNTS_FILE       = _app_path("accounts.json")
 STATS_FILE          = _app_path("stats.json")
 PAGE_STATUS_FILE    = _app_path("page_status.json")
+SOURCE_HEALTH_HISTORY_FILE = _app_path("source_health_history.json")
 STATE_FILE          = _app_path("state.json")
 FAILED_QUEUE_FILE   = _app_path("failed_queue.json")
 UPLOAD_RECEIPTS_FILE = _app_path("upload_receipts.json")
@@ -871,6 +879,17 @@ def load_page_status(path=PAGE_STATUS_FILE):
 
 def save_page_status(records, path=PAGE_STATUS_FILE):
     _write_json(path, _clean_page_status_records(records))
+
+
+def load_source_health_history(path=SOURCE_HEALTH_HISTORY_FILE):
+    """Load only bounded daily aggregates; a damaged history never blocks startup."""
+    return clean_source_health_history(_read_json(path, {}, expected_type=dict))
+
+
+def save_source_health_history(history, path=SOURCE_HEALTH_HISTORY_FILE):
+    """Persist privacy-preserving health aggregates without rotating backups."""
+    _write_json(path, clean_source_health_history(history), backup=False)
+
 
 def bump_daily_uploads(stats):
     today = pt_now().date().isoformat()
@@ -2775,6 +2794,7 @@ class App:
         self.stats    = load_stats()
         self.pages    = load_pages()
         self.page_status = load_page_status()
+        self.source_health_history = load_source_health_history()
 
         # تخطيط grid (صف 0 رأس، صف 1 نوتبوك يتمدد، صف 2-3 قضيب الأزرار):
         # grid يضمن ظهور قضيب الأزرار مهما كان ترتيب البناء،
@@ -3493,7 +3513,7 @@ class App:
         self.watch_health_label.pack(anchor="w", pady=(2, 6))
         tf = mk_card(out); tf.pack(fill="both", expand=True)
         cols = ("الصفحة", "آخر فحص", "روابط", "جديدة", "الحالة", "تتابع الفشل", "آخر نجاح", "الإجراء المقترح")
-        self.wtree = ttk.Treeview(tf, columns=cols, show="headings", height=7, selectmode="browse")
+        self.wtree = ttk.Treeview(tf, columns=cols, show="headings", height=6, selectmode="browse")
         for cl, w in zip(cols, [180, 125, 55, 55, 155, 75, 130, 310]):
             self.wtree.heading(cl, text=cl)
             self.wtree.column(cl, width=w, anchor="center")
@@ -3509,6 +3529,30 @@ class App:
         self.wtree.tag_configure("attention", foreground=WARN)
         self.wtree.tag_configure("waiting", foreground=TXT2)
         self._refresh_watch_tree()
+
+        history_card = mk_card(out)
+        history_card.pack(fill="x", pady=(8, 0))
+        history_inner = tk.Frame(history_card, bg=CARD, padx=10, pady=5)
+        history_inner.pack(fill="x")
+        self.source_health_history_var = tk.StringVar(value="")
+        tk.Label(
+            history_inner,
+            textvariable=self.source_health_history_var,
+            bg=CARD,
+            fg=TXT2,
+            font=FSM,
+            justify="right",
+            anchor="e",
+            wraplength=570,
+        ).pack(side="right", fill="x", expand=True, padx=(8, 0))
+        self.source_health_history_canvas = tk.Canvas(
+            history_inner, width=230, height=54, bg=CARD, highlightthickness=0
+        )
+        self.source_health_history_canvas.pack(side="left", fill="y")
+        self.source_health_history_canvas.bind(
+            "<Configure>", lambda _event: self._draw_source_health_history()
+        )
+        self._refresh_source_health_trend()
 
     def _refresh_watch_tree(self):
         for i in self.wtree.get_children():
@@ -3536,6 +3580,52 @@ class App:
                 st.get("last_success") or "—",
                 diagnosis["action"],
             ), tags=(tag,))
+
+    def _refresh_source_health_trend(self):
+        summary = summarize_source_health(self.source_health_history, days=7)
+        if not summary["checks"]:
+            text = "آخر 7 أيام: لا توجد فحوص مسجلة بعد؛ سيبدأ السجل مع أول فحص."
+        else:
+            issues = summary["warnings"] + summary["errors"]
+            text = (
+                f"آخر 7 أيام: {summary['checks']} فحصاً، {summary['healthy']} سليماً، "
+                f"{issues} متعثراً ({summary['success_rate']:.1f}% نجاح) في "
+                f"{summary['days_with_checks']}/7 أيام."
+            )
+        self.source_health_history_var.set(text)
+        self._draw_source_health_history(summary)
+
+    def _draw_source_health_history(self, summary=None):
+        canvas = getattr(self, "source_health_history_canvas", None)
+        if canvas is None:
+            return
+        if summary is None:
+            summary = summarize_source_health(self.source_health_history, days=7)
+        canvas.delete("all")
+        width = max(160, canvas.winfo_width())
+        height = max(42, canvas.winfo_height())
+        baseline = height - 14
+        bar_height = max(14, height - 28)
+        entries = summary["days"]
+        slot = (width - 12) / max(1, len(entries))
+        for index, entry in enumerate(entries):
+            center = 6 + slot * (index + 0.5)
+            x0, x1 = center - min(10, slot * 0.28), center + min(10, slot * 0.28)
+            checks = entry["checks"]
+            if checks:
+                y = baseline
+                for key, color in (("healthy", SUCCESS), ("warnings", "#d29922"), ("errors", ERR)):
+                    count = entry[key]
+                    segment = bar_height * count / checks
+                    if count and segment < 1:
+                        segment = 1
+                    if segment > 0:
+                        canvas.create_rectangle(x0, y - segment, x1, y, fill=color, outline="")
+                        y -= segment
+                canvas.create_text(center, max(7, baseline - bar_height - 6), text=str(checks), fill=TXT2, font=("Segoe UI", 7))
+            else:
+                canvas.create_line(x0, baseline, x1, baseline, fill=BORDER, width=2)
+            canvas.create_text(center, height - 5, text=entry["date"][-2:], fill=TXT2, font=("Segoe UI", 7))
 
     # ─────────── تبويب الصفحات ───────────
     def _tab_pages(self):
@@ -5944,12 +6034,38 @@ class App:
             if not isinstance(url, str) or not _is_valid_facebook_status_url(url):
                 logging.warning("تجاهل حدث حالة صفحة بمصدر غير صالح")
                 return
-            self.page_status[url] = advance_source_status_record(payload, self.page_status.get(url))
+            previous = clean_source_status_record(self.page_status.get(url)) or {}
+            current = advance_source_status_record(payload, previous)
+            if current is None:
+                return
+            self.page_status[url] = current
             try:
                 save_page_status(self.page_status)
             except OSError:
                 logging.exception("تعذر حفظ آخر حالة للصفحات")
+            self.source_health_history = record_source_health_check(
+                self.source_health_history, current
+            )
+            try:
+                save_source_health_history(self.source_health_history)
+            except OSError:
+                logging.exception("تعذر حفظ ملخص صحة المصادر")
+            if should_alert_on_failure_streak(
+                previous.get("failure_streak", 0),
+                current.get("failure_streak", 0),
+                FAILURE_ALERT_THRESHOLD,
+            ):
+                source_name = next((
+                    str(page.get("name")).strip()
+                    for page in self.pages
+                    if page.get("url") == url and str(page.get("name") or "").strip()
+                ), "مصدر Facebook")
+                self._log(
+                    f"تنبيه صحة المصادر: {source_name} تعثّر {current['failure_streak']} مرات متتالية. "
+                    f"{current['action']}"
+                )
             self._refresh_watch_tree()
+            self._refresh_source_health_trend()
         elif event == "quota":
             self.quota_var.set(f"طلبات الرفع اليوم: {payload['used']} / {payload['limit']}")
         elif event == "ai_test_finished":

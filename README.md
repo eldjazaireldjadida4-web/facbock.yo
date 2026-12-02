@@ -2,9 +2,14 @@
 
 [![CI](https://github.com/eldjazaireldjadida4-web/facbock.yo/actions/workflows/ci.yml/badge.svg)](https://github.com/eldjazaireldjadida4-web/facbock.yo/actions/workflows/ci.yml)
 
-أداة مكتبية مكتوبة بـPython لإدارة مراجعة مقاطع Facebook ونشرها على YouTube، مع فحص مسبق، ومتابعة سجلّ الحقوق، وإعادة المحاولة. إصدار التطوير الحالي: **4.49.33**.
+أداة مكتبية مكتوبة بـPython لإدارة مراجعة مقاطع Facebook ونشرها على YouTube، مع فحص مسبق، ومتابعة سجلّ الحقوق، وإعادة المحاولة. إصدار التطوير الحالي: **4.49.34**.
 
 سجل الإصدارات: `CHANGELOG.md`. كل دفع إلى `main` يشغّل الاختبارات و`ruff` و`compileall` و`pip check` و`pip-audit` على Ubuntu وWindows مع Python 3.11 و3.12 و3.14 عبر GitHub Actions (`.github/workflows/ci.yml`).
+
+### تاريخ صحة المصادر — 4.49.34
+
+- يعرض تبويب المراقبة اتجاه الفحوص اليومية لآخر 7 أيام ومعدل النجاح؛ يطلق تنبيهاً مرة واحدة عند 3 إخفاقات متتالية للمصدر.
+- التخزين تجميعي وخاص: 90 يوماً كحد أقصى، من دون روابط الصفحات أو نصوص الأخطاء الخام.
 
 ### صحة مصادر Facebook — 4.49.33
 

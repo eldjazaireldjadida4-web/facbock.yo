@@ -19,7 +19,7 @@ ignore = ["E501"]
 
 [tool.coverage.run]
 branch = true
-source = ["ai_client", "content_safety", "content_review_bridge", "control_plane", "facebook_auth", "facebook_preflight", "diagnostic_report", "facebook_scraper", "dependency_check", "fburls", "notify", "source_diagnostics", "texttools", "uploaderrors"]
+source = ["ai_client", "content_safety", "content_review_bridge", "control_plane", "facebook_auth", "facebook_preflight", "diagnostic_report", "facebook_scraper", "dependency_check", "fburls", "notify", "source_diagnostics", "source_health_history", "texttools", "uploaderrors"]
 
 [tool.coverage.report]
 show_missing = true
