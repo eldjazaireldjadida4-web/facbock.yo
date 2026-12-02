@@ -22,6 +22,7 @@
 | `uploaderrors.py` | تصنيف أخطاء الرفع (`classify_upload_error`، `_http_status`...) |
 | `file_security.py` | `restrict_file_permissions`، `open_private_append` |
 | `safe_logging.py` | سجلات دوّارة مع تنقيح الأسرار (`redact_sensitive_text`) |
+| `source_diagnostics.py` | تطبيع حالات الصفحات وتصنيف أعطال المصدر وتوصيات التعافي وملخص صحة المصادر |
 | `version.py` | المصدر الوحيد لرقم الإصدار (`APP_VERSION`)؛ يستورده الملف الرئيسي و`diagnostic_report` |
 | `state_repair/ledger` | إصلاح ملفات الحالة التالفة (`repair_state_files`) يبقى في الملف الرئيسي لأن اختباراته تخترق ثوابت المسارات على `app` |
 | `local_transcription.py` | تفريغ صوتي محلي اختياري |
@@ -78,7 +79,11 @@ python -m venv .venv && .venv/bin/pip install -r requirements.txt -r requirement
 
 ## الحالة الحالية
 
-- الإصدار الحالي: **4.49.32** (إصلاح تغليف Selenium Chrome: تضمين
+- الإصدار الحالي: **4.49.33** (تشخيص صحة مصادر Facebook: ملخص للمصادر
+  السليمة والمتعثرة وقيد الانتظار، وتصنيف الأخطاء مع إجراء مقترح، وسلسلة
+  الإخفاقات وآخر نجاح، وترحيل متوافق مع سجلات الحالة القديمة وتنقيحها.
+  اختبارات جديدة للتصنيف والتوصيات والتعافي والواجهة. الإصدار السابق
+  **4.49.32** (إصلاح تغليف Selenium Chrome: تضمين
   `selenium.webdriver.chrome.webdriver` صراحة في PyInstaller، والتحقق من
   استيرادها في التطبيق وdoctor قبل بدء المراقبة، ورسالة تعافٍ تناسب
   النسخة المثبّتة أو تشغيل المصدر. اختبارات انحدار للاستيراد المخفي

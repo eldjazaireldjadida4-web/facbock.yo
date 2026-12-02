@@ -28,7 +28,8 @@ fi
 echo "Running project tests..."
 pytest_out=$(mktemp)
 status=0
-.venv/bin/python -m pytest "$@" 2>&1 | tee "$pytest_out" || status=${PIPESTATUS[0]}
+.venv/bin/python -m pytest "$@" 2>&1 | tee "$pytest_out"
+status=${PIPESTATUS[0]}
 # حارس الانقطاع الصامت: يجب أن يصل pytest إلى سطر الملخص (مثل "690 passed").
 # إن لم يصل فالتشغيل انقطع (مثلاً عبر os._exit من اختبار) ويُعد فشلاً
 # حتى لو كان رمز خروج pytest صفراً.

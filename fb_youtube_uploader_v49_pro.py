@@ -1,6 +1,6 @@
 """
 ╔══════════════════════════════════════════════════════════════╗
-║   FB → YouTube Uploader  v4.49.32 PRO — Reliable Core      ║
+║   FB → YouTube Uploader  v4.49.33 PRO — Reliable Core      ║
 ║   سجل رفع آمن • سحب أوضح • إعدادات اعتماديات موحّدة         ║
 ╚══════════════════════════════════════════════════════════════╝
 """
@@ -53,6 +53,12 @@ from local_transcription import (
 )
 from safe_logging import SecureRotatingFileHandler, mask_secret, redact_sensitive_text, secure_log_handler
 from settings_validation import validate_configuration
+from source_diagnostics import (
+    advance_source_status_record,
+    clean_source_status_record,
+    diagnose_source_status,
+    source_health_counts,
+)
 from media_processing import (
     LOGO_POSITIONS,
     SHORTS_MIN_SOURCE,
@@ -850,20 +856,9 @@ def _clean_page_status_records(records):
     for url, record in records.items():
         if not isinstance(url, str) or not _is_valid_facebook_status_url(url) or not isinstance(record, dict):
             continue
-        try:
-            found = max(0, int(record.get("found", 0)))
-        except (TypeError, ValueError):
-            found = 0
-        try:
-            new = max(0, int(record.get("new", 0)))
-        except (TypeError, ValueError):
-            new = 0
-        cleaned[url.strip()[:2048]] = {
-            "time": str(record.get("time", ""))[:40],
-            "found": found,
-            "new": new,
-            "status": str(record.get("status", ""))[:500],
-        }
+        normalized = clean_source_status_record(record)
+        if normalized is not None:
+            cleaned[url.strip()[:2048]] = normalized
     if len(cleaned) > 500:
         cleaned = dict(sorted(cleaned.items(), key=lambda item: item[1]["time"])[-500:])
     return cleaned
@@ -3491,32 +3486,56 @@ class App:
                  font=("Segoe UI Semibold", 12)).pack(anchor="w", pady=(8, 0))
 
         sec(out, "حالة الصفحات المراقبة", "")
+        self.watch_health_var = tk.StringVar(value="")
+        self.watch_health_label = tk.Label(
+            out, textvariable=self.watch_health_var, bg=BG, fg=INFO, font=FSM, anchor="w"
+        )
+        self.watch_health_label.pack(anchor="w", pady=(2, 6))
         tf = mk_card(out); tf.pack(fill="both", expand=True)
-        cols = ("الصفحة", "آخر فحص", "روابط", "جديدة", "الحالة")
+        cols = ("الصفحة", "آخر فحص", "روابط", "جديدة", "الحالة", "تتابع الفشل", "آخر نجاح", "الإجراء المقترح")
         self.wtree = ttk.Treeview(tf, columns=cols, show="headings", height=7, selectmode="browse")
-        for cl, w in zip(cols, [300, 145, 70, 70, 260]):
+        for cl, w in zip(cols, [180, 125, 55, 55, 155, 75, 130, 310]):
             self.wtree.heading(cl, text=cl)
             self.wtree.column(cl, width=w, anchor="center")
         vsb = ttk.Scrollbar(tf, orient="vertical", command=self.wtree.yview)
-        self.wtree.configure(yscrollcommand=vsb.set)
-        self.wtree.pack(side="left", fill="both", expand=True, padx=2, pady=2)
-        vsb.pack(side="right", fill="y")
+        hsb = ttk.Scrollbar(tf, orient="horizontal", command=self.wtree.xview)
+        self.wtree.configure(yscrollcommand=vsb.set, xscrollcommand=hsb.set)
+        tf.grid_rowconfigure(0, weight=1)
+        tf.grid_columnconfigure(0, weight=1)
+        self.wtree.grid(row=0, column=0, sticky="nsew", padx=2, pady=2)
+        vsb.grid(row=0, column=1, sticky="ns")
+        hsb.grid(row=1, column=0, sticky="ew")
+        self.wtree.tag_configure("healthy", foreground=SUCCESS)
+        self.wtree.tag_configure("attention", foreground=WARN)
+        self.wtree.tag_configure("waiting", foreground=TXT2)
         self._refresh_watch_tree()
 
     def _refresh_watch_tree(self):
         for i in self.wtree.get_children():
             self.wtree.delete(i)
-        for p in self.pages:
-            if not p.get("enabled", True):
-                continue
-            st = self.page_status.get(p["url"], {})
+        enabled_pages = [p for p in self.pages if p.get("enabled", True)]
+        counts = source_health_counts(enabled_pages, self.page_status)
+        self.watch_health_var.set(
+            f"صحة المصادر: {counts['healthy']} سليمة، {counts['needs_action']} تحتاج إجراء، "
+            f"{counts['waiting']} بانتظار أول فحص."
+        )
+        color = WARN if counts["needs_action"] else SUCCESS if not counts["waiting"] else INFO
+        self.watch_health_label.config(fg=color)
+        for p in enabled_pages:
+            st = clean_source_status_record(self.page_status.get(p["url"])) or {}
+            diagnosis = diagnose_source_status(st.get("status", ""))
+            severity = diagnosis["severity"]
+            tag = "attention" if severity in {"warning", "error"} else "healthy" if severity == "ok" else "waiting"
             self.wtree.insert("", "end", iid=p["url"], values=(
                 p.get("name") or p["url"],
-                st.get("time", "—"),
+                st.get("time") or "—",
                 st.get("found", "—"),
                 st.get("new", "—"),
-                st.get("status", "بانتظار أول فحص…"),
-            ))
+                st.get("status") or "بانتظار أول فحص…",
+                st.get("failure_streak", 0),
+                st.get("last_success") or "—",
+                diagnosis["action"],
+            ), tags=(tag,))
 
     # ─────────── تبويب الصفحات ───────────
     def _tab_pages(self):
@@ -5921,7 +5940,11 @@ class App:
                     f"(نوع الخطأ: {payload.get('error_type', 'غير معروف')})."
                 )
         elif event == "page_status":
-            self.page_status[payload["url"]] = payload
+            url = payload.get("url") if isinstance(payload, dict) else None
+            if not isinstance(url, str) or not _is_valid_facebook_status_url(url):
+                logging.warning("تجاهل حدث حالة صفحة بمصدر غير صالح")
+                return
+            self.page_status[url] = advance_source_status_record(payload, self.page_status.get(url))
             try:
                 save_page_status(self.page_status)
             except OSError:
