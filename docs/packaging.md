@@ -70,10 +70,10 @@ build_windows.bat
 الناتج: `dist\facbock-yo\`. ثم يُترجم المثبّت (إن كان Inno Setup مثبتاً):
 
 ```bat
-"C:\Program Files (x86)\Inno Setup 6\ISCC.exe" /DAppVersion=4.49.31 installer\facbock-yo.iss
+"C:\Program Files (x86)\Inno Setup 6\ISCC.exe" /DAppVersion=4.49.32 installer\facbock-yo.iss
 ```
 
-الناتج: `installer-output\facbock-yo-4.49.31-windows-x86_64-setup.exe`.
+الناتج: `installer-output\facbock-yo-4.49.32-windows-x86_64-setup.exe`.
 
 ## البناء على Linux
 
@@ -81,14 +81,14 @@ build_windows.bat
 bash build_linux.sh
 ```
 
-الناتج: `dist/facbock-yo/` + `dist/facbock-yo-4.49.31-linux-x86_64.tar.gz`.
+الناتج: `dist/facbock-yo/` + `dist/facbock-yo-4.49.32-linux-x86_64.tar.gz`.
 ملف `facbock-yo.sh` داخل الحزمة ينسخ `config.ini.example` إلى
 `config.ini` عند أول تشغيل إن لم يوجد، ثم يشغّل التطبيق.
 
 ## سير عمل الإصدار على GitHub
 
 `.github/workflows/release.yml`: عند دفع وسم `v*` (مثلاً
-`git tag v4.49.31 && git push origin v4.49.31`) أو تشغيله يدوياً، يبني
+`git tag v4.49.32 && git push origin v4.49.32`) أو تشغيله يدوياً، يبني
 المثبّت على `windows-latest` (PyInstaller + Inno Setup عبر Chocolatey)،
 ويتحقق من المنفّذ المجمّد (`--version` و`--help` و`--preflight` الذي
 يجب أن يخرج برمز 2 في نسخة نظيفة — أي «بيانات اعتماد مفقودة» لا عطل)،
@@ -124,7 +124,9 @@ bash build_linux.sh
    `winget install --id Gyan.FFmpeg -e` ثم أغلق النافذة وأعد فتحها.
    بدونه يرفض التطبيق فحص الفيديو وتركيب الشعار.
 2. **Google Chrome**: يلزم لسحب Facebook عبر Selenium (المشغّل
-   `chromedriver` يُنزَّل تلقائياً بواسطة Selenium Manager).
+   `chromedriver` يُنزَّل تلقائياً بواسطة Selenium Manager). تتضمن حزمة
+   التطبيق وحدة Chrome WebDriver صراحةً؛ ويكشف فحص الجاهزية مبكراً عن
+   تثبيت Selenium الناقص بدلاً من فشل دورة المراقبة دون نتيجة.
 3. **`client_secrets.json`**: من Google Cloud، يُوضع في مجلد التثبيت
    (أو أي مسار تحدده في الإعدادات).
 4. **رمز حساب YouTube**: شغّل الواجهة مرة واحدة وسجّل الدخول؛ يُحفظ

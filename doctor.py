@@ -104,8 +104,11 @@ def _collect_checks(add_check, config, config_error, app_directory):
     # 2) المكتبات
     missing = missing_runtime_dependencies()
     if missing:
-        add_check("مكتبات Python", BAD, "ناقصة أو غير قابلة للاستيراد: " + ", ".join(missing),
-                  "شغّل setup.bat (Windows) أو ./setup.sh لتثبيت الحزم المتوافقة")
+        if getattr(sys, "frozen", False):
+            install_hint = "الحزمة المثبتة ناقصة؛ نزّل وأعد تثبيت أحدث إصدار من facbock.yo"
+        else:
+            install_hint = "شغّل setup.bat (Windows) أو ./setup.sh لتثبيت الحزم المتوافقة"
+        add_check("مكتبات Python", BAD, "ناقصة أو غير مكتملة: " + ", ".join(missing), install_hint)
     else:
         add_check("مكتبات Python", OK, "كل المكتبات المطلوبة موجودة، بما فيها portalocker")
 

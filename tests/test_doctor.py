@@ -84,3 +84,30 @@ def test_main_with_complete_rights_config_reports_strict_gate(hermetic, capsys):
 def test_ffmpeg_install_hint_matches_platform(monkeypatch, platform_name, expected):
     monkeypatch.setattr(doctor, "os", SimpleNamespace(name=platform_name))
     assert expected in doctor._ffmpeg_install_hint()
+
+
+@pytest.mark.parametrize(
+    ("frozen", "expected_hint"),
+    [
+        (False, "./setup.sh"),
+        (True, "أعد تثبيت أحدث إصدار من facbock.yo"),
+    ],
+)
+def test_missing_dependencies_hint_matches_packaging_mode(
+    hermetic, monkeypatch, frozen, expected_hint
+):
+    monkeypatch.setattr(doctor, "missing_runtime_dependencies", lambda: ["selenium"])
+    monkeypatch.setattr(doctor.sys, "frozen", frozen, raising=False)
+    config, config_error = doctor._load_config(str(hermetic))
+    results = []
+
+    doctor._collect_checks(
+        lambda name, status, detail="", fix="": results.append((name, status, detail, fix)),
+        config,
+        config_error,
+        str(hermetic),
+    )
+
+    dependency_check = next(row for row in results if row[0] == "مكتبات Python")
+    assert dependency_check[1] == doctor.BAD
+    assert expected_hint in dependency_check[3]

@@ -83,6 +83,12 @@ def test_spec_doctor_hidden_imports_cover_runtime_imports() -> None:
         assert f'"{module}"' in text, f"doctor bundle must import {module}"
 
 
+def test_main_bundle_explicitly_includes_dynamic_chrome_webdriver() -> None:
+    text = SPEC.read_text(encoding="utf-8")
+    main_hidden_imports = text.split("HIDDEN_IMPORTS = [", 1)[1].split("]", 1)[0]
+    assert '"selenium.webdriver.chrome.webdriver"' in main_hidden_imports
+
+
 def test_spec_reads_version_from_version_py() -> None:
     text = SPEC.read_text(encoding="utf-8")
     assert "version.py" in text

@@ -251,6 +251,30 @@ def test_selenium_does_not_hide_automation_or_bypass_detection(monkeypatch) -> N
     assert not any(value.startswith("user-agent=") for value in created["options"].arguments)
 
 
+def test_selenium_missing_chrome_module_has_actionable_message(monkeypatch):
+    class FakeOptions:
+        def add_argument(self, _value):
+            pass
+
+    error = ModuleNotFoundError(
+        "No module named 'selenium.webdriver.chrome.webdriver'",
+        name="selenium.webdriver.chrome.webdriver",
+    )
+    messages = []
+    monkeypatch.setattr(app, "Options", FakeOptions)
+    monkeypatch.setattr(app, "config", configparser.ConfigParser(interpolation=None))
+
+    def fail_chrome(**_kwargs):
+        raise error
+
+    monkeypatch.setattr(app.webdriver, "Chrome", fail_chrome)
+
+    assert app.init_driver(headless=False, log_cb=messages.append) is None
+    assert len(messages) == 1
+    assert "أعد تثبيت أحدث إصدار" in messages[0]
+    assert "selenium.webdriver.chrome.webdriver" not in messages[0]
+
+
 def test_invalid_facebook_page_never_reaches_browser_or_ytdlp(monkeypatch) -> None:
     class Driver:
         def __init__(self):

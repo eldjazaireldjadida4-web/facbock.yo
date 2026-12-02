@@ -71,6 +71,8 @@ HIDDEN_IMPORTS = [
     "googleapiclient.discovery_cache",
     "google.auth.transport.requests",
     "google_auth_oauthlib.flow",
+    # Selenium loads the Chrome WebDriver implementation dynamically.
+    "selenium.webdriver.chrome.webdriver",
 ]
 
 # Modules the readiness checker verifies (dependency_check.RUNTIME_IMPORTS).
