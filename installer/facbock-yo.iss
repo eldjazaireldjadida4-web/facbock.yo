@@ -1,12 +1,12 @@
 ; Inno Setup script for facbock.yo (FB → YouTube Uploader Pro).
 ; Compile on Windows after building the bundle (build_windows.bat):
-;   "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" /DAppVersion=4.49.32 installer\facbock-yo.iss
+;   "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" /DAppVersion=4.49.33 installer\facbock-yo.iss
 ; or let the GitHub release workflow do it (.github/workflows/release.yml).
 ; The version is passed in with /DAppVersion; the default below must stay
 ; in sync with version.py (tests/test_packaging.py enforces this).
 
 #ifndef AppVersion
-  #define AppVersion "4.49.32"
+  #define AppVersion "4.49.33"
 #endif
 #define AppName "facbock.yo — FB to YouTube Uploader Pro"
 #define AppPublisher "eldjazaireldjadida4-web"
