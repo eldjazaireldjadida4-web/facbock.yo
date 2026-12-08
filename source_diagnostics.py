@@ -38,6 +38,19 @@ def diagnose_source_status(status: object) -> dict[str, str]:
             "action": "أغلق Chrome وأعد تشغيل التطبيق، ثم أعد فحص الصفحة.",
         }
     if (
+        "تعذر تشغيل المتصفح" in folded
+        or "selenium.webdriver.chrome.webdriver" in folded
+        or "no module named 'selenium" in folded
+    ):
+        # قبل فرع الشبكة قصداً: نص فشل تشغيل المتصفح قد يحمل سبب
+        # المحاولة الأولى («تعذر الاتصال»)، وحقيقة تعذّر تشغيل
+        # المتصفح نفسها هي التشخيص الأهم لا سبب المحاولة الأولى.
+        return {
+            "code": "browser_unavailable",
+            "severity": "error",
+            "action": "ثبّت Chrome وحدّث التطبيق، ثم شغّل فحص الجاهزية.",
+        }
+    if (
         "تعذر الاتصال بفيسبوك" in folded
         or "network unavailable" in folded
         or "connection reset" in folded
@@ -46,16 +59,6 @@ def diagnose_source_status(status: object) -> dict[str, str]:
             "code": "network_unavailable",
             "severity": "error",
             "action": "تحقق من الإنترنت وإعداد الوكيل، ثم أعد فحص المصدر.",
-        }
-    if (
-        "تعذر تشغيل المتصفح" in folded
-        or "selenium.webdriver.chrome.webdriver" in folded
-        or "no module named 'selenium" in folded
-    ):
-        return {
-            "code": "browser_unavailable",
-            "severity": "error",
-            "action": "ثبّت Chrome وحدّث التطبيق، ثم شغّل فحص الجاهزية.",
         }
     if "لم تُرجع الصفحة روابط فيديو" in folded or "لم ترجع الصفحة روابط فيديو" in folded:
         return {

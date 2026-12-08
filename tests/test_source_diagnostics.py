@@ -91,6 +91,20 @@ def test_browser_restart_failure_keeps_browser_diagnosis_over_network_cause():
         assert "Chrome" in result["action"]
 
 
+def test_browser_unavailable_beats_network_cause():
+    # «تعذر تشغيل المتصفح» يحمل سبب المحاولة الأولى («تعذر الاتصال»)؛
+    # التشخيص يجب أن يبقى عدم توفر المتصفح لا عطل شبكة.
+    for status in (
+        "تعذر تشغيل المتصفح: تعذر الاتصال بفيسبوك",
+        "تعذر تشغيل المتصفح: connection reset by peer",
+        "no module named 'selenium': network unavailable",
+    ):
+        result = diagnose_source_status(status)
+        assert result["code"] == "browser_unavailable"
+        assert result["severity"] == "error"
+        assert "Chrome" in result["action"]
+
+
 def test_no_new_items_beats_generic_error_prefix():
     result = diagnose_source_status("خطأ: لا توجد روابط جديدة")
     assert result["code"] == "no_new_items"
