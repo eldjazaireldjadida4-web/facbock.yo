@@ -40,7 +40,7 @@ def diagnose_source_status(status: object) -> dict[str, str]:
     if (
         "تعذر تشغيل المتصفح" in folded
         or "selenium.webdriver.chrome.webdriver" in folded
-        or "no module named 'selenium" in folded
+        or ("no module named" in folded and "selenium" in folded)
     ):
         # قبل فرع الشبكة قصداً: نص فشل تشغيل المتصفح قد يحمل سبب
         # المحاولة الأولى («تعذر الاتصال»)، وحقيقة تعذّر تشغيل

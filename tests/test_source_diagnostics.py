@@ -105,6 +105,19 @@ def test_browser_unavailable_beats_network_cause():
         assert "Chrome" in result["action"]
 
 
+def test_browser_unavailable_double_quoted_selenium_module():
+    # المطابقة لا تشترط علامة الاقتباس: الصيغة بعلامتي اقتباس
+    # مزدوجتين تُصنَّف عدم توفر متصفح كالصيغة المفردة تماماً.
+    for status in (
+        'No module named "selenium"',
+        'no module named "selenium": network unavailable',
+    ):
+        result = diagnose_source_status(status)
+        assert result["code"] == "browser_unavailable"
+        assert result["severity"] == "error"
+        assert "Chrome" in result["action"]
+
+
 def test_no_new_items_beats_generic_error_prefix():
     result = diagnose_source_status("خطأ: لا توجد روابط جديدة")
     assert result["code"] == "no_new_items"
