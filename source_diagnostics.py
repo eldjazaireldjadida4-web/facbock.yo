@@ -28,6 +28,15 @@ def diagnose_source_status(status: object) -> dict[str, str]:
             "severity": "error",
             "action": "جدّد جلسة Facebook أو كوكيزها، وأكمل أي تحقق يدوياً.",
         }
+    if "تعطل المتصفح" in folded or "فشل بعد إعادة تشغيل المتصفح" in folded:
+        # قبل فرع الشبكة قصداً: نص إعادة التشغيل يحمل خطأ المحاولة
+        # الأصلية (ومنها «تعذر الاتصال»)، وحقيقة فشل إعادة التشغيل
+        # نفسها هي التشخيص الأهم لا سبب المحاولة الأولى.
+        return {
+            "code": "browser_error",
+            "severity": "error",
+            "action": "أغلق Chrome وأعد تشغيل التطبيق، ثم أعد فحص الصفحة.",
+        }
     if (
         "تعذر الاتصال بفيسبوك" in folded
         or "network unavailable" in folded
@@ -48,29 +57,25 @@ def diagnose_source_status(status: object) -> dict[str, str]:
             "severity": "error",
             "action": "ثبّت Chrome وحدّث التطبيق، ثم شغّل فحص الجاهزية.",
         }
-    if "تعطل المتصفح" in folded or "فشل بعد إعادة تشغيل المتصفح" in folded:
-        return {
-            "code": "browser_error",
-            "severity": "error",
-            "action": "أغلق Chrome وأعد تشغيل التطبيق، ثم أعد فحص الصفحة.",
-        }
     if "لم تُرجع الصفحة روابط فيديو" in folded or "لم ترجع الصفحة روابط فيديو" in folded:
         return {
             "code": "empty_source_result",
             "severity": "warning",
             "action": "تحقق من رابط تبويب Reels وإمكانية الوصول إلى المنشورات.",
         }
+    if "لا توجد روابط جديدة" in folded:
+        # قبل فرع «خطأ:» العام قصداً: «خطأ: لا توجد روابط جديدة»
+        # نتيجة طبيعية لا خطأ استخراج.
+        return {
+            "code": "no_new_items",
+            "severity": "ok",
+            "action": "لا إجراء؛ ستتم إعادة الفحص في الدورة التالية.",
+        }
     if "تعذر استخراج روابط الفيديو" in folded or "خطأ:" in folded or "خطأ بعد" in folded:
         return {
             "code": "scrape_error",
             "severity": "warning",
             "action": "راجع سجل التشغيل، وتحقق من الرابط والجلسة ثم أعد الفحص.",
-        }
-    if "لا توجد روابط جديدة" in folded:
-        return {
-            "code": "no_new_items",
-            "severity": "ok",
-            "action": "لا إجراء؛ ستتم إعادة الفحص في الدورة التالية.",
         }
     if "تم الفحص" in folded:
         return {
@@ -126,6 +131,11 @@ def advance_source_status_record(payload: object, previous: object = None) -> di
     previous_record = clean_source_status_record(previous) or {}
     if record["severity"] in _ATTENTION_SEVERITIES:
         record["failure_streak"] = _non_negative_int(previous_record.get("failure_streak", 0)) + 1
+        record["last_success"] = previous_record.get("last_success", "")
+    elif record["code"] == "pending":
+        # فحص غير حاسم (حالة فارغة): لا يصفّر السلسلة ولا يمحو آخر
+        # نجاح؛ يُبقي ما كان قبل الفحص حتى يأتي فحص حاسم.
+        record["failure_streak"] = _non_negative_int(previous_record.get("failure_streak", 0))
         record["last_success"] = previous_record.get("last_success", "")
     else:
         record["failure_streak"] = 0

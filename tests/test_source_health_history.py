@@ -24,12 +24,12 @@ def test_daily_health_aggregate_counts_outcomes_without_source_details():
     history = record_source_health_check(history, _record("تم الفحص"), now=TODAY)
     history = record_source_health_check(
         history,
-        _record("لم تُرجع الصفحة روابط فيديو", url="https://www.facebook.com/private/reels/"),
+        _record("لم تُرجع الصفحة روابط فيديو: https://www.facebook.com/private/reels/"),
         now=TODAY,
     )
     history = record_source_health_check(
         history,
-        _record("يلزم تسجيل الدخول إلى Facebook", token="private-value"),
+        _record("يلزم تسجيل الدخول إلى Facebook token=abc123SECRET"),
         now=TODAY,
     )
 
@@ -42,7 +42,9 @@ def test_daily_health_aggregate_counts_outcomes_without_source_details():
     assert summary["days_with_checks"] == 1
     assert summary["days"][-1]["date"] == TODAY.isoformat()
     stored = json.dumps(history, ensure_ascii=False)
-    assert "private-value" not in stored
+    # الأسرار هنا في نص الحالة نفسه (حقل يُقرأ للتصنيف) لا في مفاتيح
+    # إضافية يتجاهلها التسجيل؛ فالغياب يثبت فعلاً أنها لا تُحفظ.
+    assert "abc123SECRET" not in stored
     assert "facebook.com/private" not in stored
     assert "لم تُرجع الصفحة" not in stored
 

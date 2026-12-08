@@ -78,6 +78,49 @@ def test_failure_streak_increments_and_retains_last_success():
     assert recovered["last_success"] == "2026-12-02 17:00:00"
 
 
+def test_browser_restart_failure_keeps_browser_diagnosis_over_network_cause():
+    # نص إعادة التشغيل يحمل سبب المحاولة الأولى («تعذر الاتصال»)؛
+    # التشخيص يجب أن يبقى خطأ متصفح لا عطل شبكة.
+    for status in (
+        "فشل بعد إعادة تشغيل المتصفح: تعذر الاتصال بفيسبوك",
+        "تعطل المتصفح: تعذر الاتصال بفيسبوك",
+    ):
+        result = diagnose_source_status(status)
+        assert result["code"] == "browser_error"
+        assert result["severity"] == "error"
+        assert "Chrome" in result["action"]
+
+
+def test_no_new_items_beats_generic_error_prefix():
+    result = diagnose_source_status("خطأ: لا توجد روابط جديدة")
+    assert result["code"] == "no_new_items"
+    assert result["severity"] == "ok"
+
+
+def test_pending_status_preserves_failure_streak_and_last_success():
+    success = advance_source_status_record({
+        "time": "2026-12-02 14:00:00",
+        "status": "تم الفحص",
+    })
+    first_failure = advance_source_status_record({
+        "time": "2026-12-02 15:00:00",
+        "status": "تعذر الاتصال بفيسبوك",
+    }, success)
+    second_failure = advance_source_status_record({
+        "time": "2026-12-02 16:00:00",
+        "status": "تعذر الاتصال بفيسبوك",
+    }, first_failure)
+    pending = advance_source_status_record({
+        "time": "2026-12-02 17:00:00",
+        "status": "",
+    }, second_failure)
+
+    assert pending["code"] == "pending"
+    assert pending["severity"] == "pending"
+    assert pending["failure_streak"] == 2
+    assert pending["last_success"] == success["last_success"]
+
+
 def test_health_counts_skip_disabled_sources_and_mark_unchecked_sources_waiting():
     pages = [
         {"url": "healthy", "enabled": True},
