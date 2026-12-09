@@ -1,6 +1,6 @@
 """
 ╔══════════════════════════════════════════════════════════════╗
-║   FB → YouTube Uploader  v4.49.38 PRO — Reliable Core      ║
+║   FB → YouTube Uploader  v4.49.39 PRO — Reliable Core      ║
 ║   سجل رفع آمن • سحب أوضح • إعدادات اعتماديات موحّدة         ║
 ╚══════════════════════════════════════════════════════════════╝
 """
@@ -1486,8 +1486,8 @@ AI_KEYS_FILE = _app_path("ai_keys.json")
 # ════════════════════════════════════════════════════
 # AI — Gemini (منطق العميل معزول في ai_client.py)
 # ════════════════════════════════════════════════════
-from ai_client import (AI_STYLES, GEMINI_MODELS, _extract_json, _iso_in_past,
-                       ai_ping_key)
+from ai_client import (AI_STYLES, GEMINI_MODELS, METADATA_PROMPT_VERSION,
+                       _extract_json, _iso_in_past, ai_ping_key)
 
 def load_ai_keys():
     """كل عنصر: {key, exhausted_until (ISO أو ''), last_error}."""
@@ -1542,7 +1542,7 @@ def ai_generate_metadata(raw_title, raw_desc, page_name, duration, model,
     title = ""
     if not preserve_title:
         title = normalize_generated_title(
-            ai_client.clean_generated_title_text(data.get("title"))
+            ai_client.clean_generated_title_text(data.get("title"), page_names=page_name)
         )
         if not title or is_generic_title(title):
             # عنوان سيئ لا يُسقط وصفاً ووسوماً جيدين؛ الدورة تعود إلى
@@ -1551,8 +1551,9 @@ def ai_generate_metadata(raw_title, raw_desc, page_name, duration, model,
                 log_cb("أعاد الذكاء الاصطناعي عنواناً فارغاً أو عاماً؛ سيُستخدم تحسين القواعد للعنوان.")
             title = ""
 
-    description = ai_client.clean_generated_description(data.get("description"))
-    tags = ai_client.clean_generated_tags(data.get("tags"))
+    description = ai_client.clean_generated_description(data.get("description"),
+                                                        page_names=page_name)
+    tags = ai_client.clean_generated_tags(data.get("tags"), page_names=page_name)
     if not description and not tags:
         return None
     return {"title": title, "description": description, "tags": tags}
@@ -2413,6 +2414,11 @@ def download_video(url, page_name="", log_cb=None, retries=MAX_RETRIES, remove_t
                     if log_cb:
                         log_cb(f"اعتُمد عنوان المنشور الملتقط من Facebook: {title[:40]}")
             description = sanitize_public_text(info.get("description") or "", keep_newlines=True)
+            # الوصف الاحتياطي (يُستخدم كما هو عند تعطيل AI أو فشله) يُجرَّد
+            # من إشارات المصدر بالمساعد نفسه قبل إسناد المصدر: تذييل
+            # ensure_source_attribution أدناه إسناد حقوق مقصود ومختبَر
+            # («المصدر الأصلي:») فيُضاف بعد التجريد لا قبله.
+            description = ai_client.strip_source_mentions(description, page_names=page_name)
             if title_generic and description:
                 caption_title = _prepare_facebook_title(
                     pick_caption_line(description), source_names, remove_tags,
@@ -8169,15 +8175,23 @@ class App:
         transcript_hash = hashlib.sha256(transcript.encode("utf-8")).hexdigest() if transcript else ""
         hint = "\n".join(top_performing_titles(3, min_views=100))
         # بصمة كل مدخلات المطالبة: عنوان أو أسلوب أو نموذج متغيّر يجب أن
-        # يعيد التوليد بدل إعادة استخدام وصف/وسوم الجيل الأول.
-        prompt_fingerprint = hashlib.sha256("\n".join([
+        # يعيد التوليد بدل إعادة استخدام وصف/وسوم الجيل الأول. وإصدار
+        # المطالبة ضمنها حتى لا تُعاد بيانات وُلدت قبل قواعد «محتوى أصلي
+        # على يوتيوب» (4.49.39) حرفياً.
+        prompt_inputs = [
             str(video_data.get("title", "")),
             str(video_data.get("desc", "")),
             str(settings.get("ai_model", GEMINI_MODELS[0])),
             str(settings.get("ai_style", "احترافي متوازن")),
             "1" if settings.get("preserve_facebook_title", True) else "0",
             hint,
-        ]).encode("utf-8")).hexdigest()
+        ]
+        prompt_fingerprint = hashlib.sha256(
+            "\n".join([METADATA_PROMPT_VERSION, *prompt_inputs]).encode("utf-8")
+        ).hexdigest()
+        legacy_fingerprint = hashlib.sha256(
+            "\n".join(prompt_inputs).encode("utf-8")
+        ).hexdigest()
         cached = cache.get(item["id"])
         if (
             isinstance(cached, dict)
@@ -8186,6 +8200,25 @@ class App:
         ):
             self._log("بيانات AI من الذاكرة (سبق توليدها لهذا المقطع)")
             return cached
+        # إدخال مخزّن من إصدار مطالبة أقدم (البصمة القديمة بلا إصدار تطابق
+        # والتفريغ نفسه): لا يُعاد توليده، لكن يُجرَّد من إشارات المصدر
+        # عند قراءته حتى لا يصل وصف/وسم يذكر فيسبوك أو الصفحة إلى YouTube.
+        # أي اختلاف آخر (تفريغ أو عنوان أو أسلوب) يسقط إلى إعادة التوليد.
+        if (
+            isinstance(cached, dict)
+            and cached.get("_transcript_hash", "") == transcript_hash
+            and cached.get("_prompt_hash", "") == legacy_fingerprint
+        ):
+            stale = dict(cached)
+            stale["description"] = ai_client.clean_generated_description(
+                stale.get("description"), page_names=item.get("page", ""))
+            stale["tags"] = ai_client.clean_generated_tags(
+                stale.get("tags"), page_names=item.get("page", ""))
+            if stale.get("title"):
+                stale["title"] = normalize_generated_title(
+                    ai_client.clean_generated_title_text(
+                        stale.get("title"), page_names=item.get("page", "")))
+            return stale
         meta = ai_generate_metadata(
             video_data.get("title", ""), video_data.get("desc", ""),
             item.get("page", ""), video_data.get("duration", 0),

@@ -234,3 +234,192 @@ def test_ai_title_is_ignored_when_preservation_is_on(ai_cycle) -> None:
 
     assert ai_cycle["title"] == "عنوان المصدر من فيسبوك"
     assert "وصف محسّن" in ai_cycle["desc"]
+
+
+# ─────────────────────────── 4.49.39: محتوى أصلي على يوتيوب ───────────────────────────
+def test_prompt_never_names_the_source_or_its_platform() -> None:
+    for preserve in (False, True):
+        prompt = ai_client.build_metadata_prompt(
+            "عنوان", "وصف", "الوطنية TV", 60, "احترافي متوازن",
+            preserve_title=preserve,
+        )
+
+        assert "فيسبوك" not in prompt
+        assert "facebook" not in prompt.lower()
+        assert "الوطنية" not in prompt
+        assert "صفحة فيسبوك" not in prompt
+        assert "Reel" not in prompt
+        assert "مقطع فيديو قصير" in prompt
+        assert "محتوى أصلي على يوتيوب" in prompt
+
+
+def test_prompt_requires_hook_fact_first() -> None:
+    prompt = ai_client.build_metadata_prompt(
+        "عنوان", "وصف", "الوطنية TV", 60, "احترافي متوازن"
+    )
+
+    assert "أكثر معلومة إثارة" in prompt
+    assert "لا تبدأ بعبارة عامة" in prompt
+    assert "أهم حقيقة واحدة" in prompt
+    assert "لا افتتاحية عامة" in prompt
+
+
+def test_strip_source_mentions_removes_phrases_and_page_name() -> None:
+    cleaned = ai_client.strip_source_mentions(
+        "هدف رائع من صفحة الوطنية TV على فيسبوك", page_names="الوطنية TV"
+    )
+    assert cleaned == "هدف رائع"
+
+    cleaned = ai_client.strip_source_mentions(
+        "منقول من صفحة الوطنية TV\nشاهدوا الهدف الرائع على فيسبوك. النتيجة 2-1.",
+        page_names="الوطنية TV",
+    )
+    assert "منقول" not in cleaned
+    assert "فيسبوك" not in cleaned
+    assert "الوطنية" not in cleaned
+    assert "النتيجة 2-1" in cleaned
+    assert "  " not in cleaned
+    assert not cleaned.endswith(("،", ":", "من"))
+
+    # اسم مسبوق بحرف جر ملتصق («للـوطنية») يُحذف ولا يبقى «ل» يتيمة.
+    assert ai_client.strip_source_mentions(
+        "شكرا ل" + "الوطنية TV" + " على الفيديو", page_names="الوطنية TV"
+    ) == "شكرا على الفيديو"
+    # نص بلا إشارات مصدر يمر كما هو.
+    assert ai_client.strip_source_mentions("هدف رائع في الدقيقة 90") == \
+        "هدف رائع في الدقيقة 90"
+
+
+def test_title_cleaner_strips_source_mentions() -> None:
+    cleaned = ai_client.clean_generated_title_text(
+        "هدف رائع من صفحة الوطنية TV على فيسبوك", page_names="الوطنية TV"
+    )
+    assert cleaned == "هدف رائع"
+
+    cleaned = ai_client.clean_generated_title_text(
+        "Watch this on Facebook, reposted from SomePage", page_names="SomePage"
+    )
+    assert "Facebook" not in cleaned
+    assert "SomePage" not in cleaned
+
+
+def test_description_cleaner_strips_source_mentions() -> None:
+    cleaned = ai_client.clean_generated_description(
+        "منقول من صفحة الوطنية TV\nشاهدوا الهدف الرائع على فيسبوك. النتيجة 2-1.",
+        page_names="الوطنية TV",
+    )
+    assert "فيسبوك" not in cleaned
+    assert "منقول" not in cleaned
+    assert "الوطنية" not in cleaned
+    assert "النتيجة 2-1" in cleaned
+    assert "  " not in cleaned
+
+
+def test_tags_cleaner_drops_source_tags() -> None:
+    tags = ai_client.clean_generated_tags(
+        ["فيسبوك", "الوطنية TV", "كرة القدم", "Facebook"], page_names="الوطنية TV"
+    )
+    assert tags == ["كرة القدم"]
+
+
+def test_ai_generate_metadata_strips_source_mentions_from_model_output(monkeypatch) -> None:
+    def fake_gemini(prompt, *_args, **_kwargs):
+        assert "فيسبوك" not in prompt
+        return json.dumps({
+            "title": "هدف رائع من صفحة الوطنية TV على فيسبوك",
+            "description": "منقول من صفحة الوطنية TV\nالنتيجة 2-1.",
+            "tags": ["فيسبوك", "كرة القدم"],
+        }), []
+
+    monkeypatch.setattr(app, "gemini_generate", fake_gemini)
+    meta = app.ai_generate_metadata(
+        "عنوان المصدر", "وصف المصدر", "الوطنية TV", 30, "model",
+        "احترافي متوازن", preserve_title=False,
+    )
+
+    assert meta is not None
+    assert meta["title"] == "هدف رائع"
+    assert "فيسبوك" not in meta["description"]
+    assert "منقول" not in meta["description"]
+    assert "الوطنية" not in meta["description"]
+    assert "النتيجة 2-1" in meta["description"]
+    assert meta["tags"] == ["كرة القدم"]
+
+
+def test_fallback_description_is_stripped_of_source_mentions(monkeypatch, tmp_path) -> None:
+    from pathlib import Path
+
+    monkeypatch.setattr(app, "VIDEO_DIRECTORY", str(tmp_path / "out"))
+    video = tmp_path / "123.mp4"
+    video.write_bytes(b"video")
+
+    class FakeYDL:
+        def __init__(self, options):
+            self.file = Path(options["outtmpl"].replace("%(id)s.%(ext)s", "123.mp4"))
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_a):
+            return False
+
+        def extract_info(self, _url, download=True):
+            self.file.write_bytes(b"video")
+            return {
+                "id": "123",
+                "title": "عنوان المقطع",
+                "description": "منقول من صفحة الوطنية TV\nالنتيجة 2-1، شاهدوها على فيسبوك",
+                "uploader": "Elwatania TV",
+                "duration": 30,
+                "filepath": str(self.file),
+            }
+
+        def prepare_filename(self, _info):
+            return str(self.file)
+
+    monkeypatch.setattr(app.yt_dlp, "YoutubeDL", FakeYDL)
+    data = app.download_video("https://facebook.com/reel/123", "الوطنية TV")
+
+    assert data is not None
+    body, _, _footer = data["desc"].partition("المصدر الأصلي:")
+    assert "فيسبوك" not in body
+    assert "منقول" not in body
+    assert "الوطنية" not in body
+    assert "النتيجة 2-1" in body
+    # تذييل الإسناد («المصدر الأصلي:») ميزة حقوق مقصودة تُضاف بعد التجريد.
+    assert "المصدر الأصلي: الوطنية TV" in data["desc"]
+
+
+def test_stale_ai_cache_is_stripped_on_read(monkeypatch) -> None:
+    import hashlib
+
+    worker = app.App.__new__(app.App)
+    worker._log = lambda *args, **kwargs: None
+    monkeypatch.setattr(app, "top_performing_titles", lambda *args, **kwargs: "")
+    item = {"id": "vid1", "page": "الوطنية TV"}
+    video_data = {"title": "عنوان", "desc": "وصف", "duration": 30}
+    settings = {"ai_model": "gemini-2.5-flash", "ai_style": "احترافي متوازن",
+                "preserve_facebook_title": True}
+    prompt_inputs = ["عنوان", "وصف", "gemini-2.5-flash", "احترافي متوازن", "1", ""]
+    legacy_fingerprint = hashlib.sha256(
+        "\n".join(prompt_inputs).encode("utf-8")).hexdigest()
+    current_fingerprint = hashlib.sha256(
+        "\n".join([ai_client.METADATA_PROMPT_VERSION, *prompt_inputs]).encode("utf-8")
+    ).hexdigest()
+    dirty = {"title": "هدف من صفحة الوطنية TV",
+             "description": "منقول من صفحة الوطنية TV\nالنتيجة 2-1.",
+             "tags": ["فيسبوك", "كرة"], "_transcript_hash": ""}
+
+    monkeypatch.setattr(app, "load_state", lambda: {"ai_cache": {
+        "vid1": {**dirty, "_prompt_hash": legacy_fingerprint}}})
+    stale = worker._ai_metadata(item, video_data, settings)
+    assert stale["title"] == "هدف"
+    assert "فيسبوك" not in stale["description"]
+    assert "منقول" not in stale["description"]
+    assert "النتيجة 2-1" in stale["description"]
+    assert stale["tags"] == ["كرة"]
+
+    monkeypatch.setattr(app, "load_state", lambda: {"ai_cache": {
+        "vid1": {**dirty, "_prompt_hash": current_fingerprint}}})
+    fresh = worker._ai_metadata(item, video_data, settings)
+    assert fresh["description"] == dirty["description"]
