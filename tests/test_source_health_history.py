@@ -106,8 +106,16 @@ def test_history_round_trip_uses_atomic_app_storage(tmp_path):
 
 
 def test_watch_trend_label_and_canvas_show_recent_health():
+    # نافذة «آخر 7 أيام» في _refresh_source_health_trend مرتكزة على تاريخ
+    # اليوم الحقيقي، فالفحص يُسجَّل بتاريخ اليوم لا بتاريخ ثابت، وإلا سقط
+    # خارج النافذة بعد أسبوع (كما حدث في 2026-12-09 مع تاريخ 2026-12-02).
+    # يوم الحدث يُشتق من طابع `time` في السجل لا من `now`، فيجب أن يحمل
+    # الطابع نفسه تاريخ اليوم أيضاً.
+    today = date.today()
     history = record_source_health_check(
-        empty_source_health_history(), _record("تم الفحص"), now=TODAY
+        empty_source_health_history(),
+        _record("تم الفحص", timestamp=today.strftime("%Y-%m-%d 15:00:00")),
+        now=today,
     )
 
     class FakeCanvas:
