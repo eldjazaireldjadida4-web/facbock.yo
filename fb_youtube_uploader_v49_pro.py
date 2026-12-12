@@ -1,6 +1,6 @@
 """
 ╔══════════════════════════════════════════════════════════════╗
-║   FB → YouTube Uploader  v4.49.39 PRO — Reliable Core      ║
+║   FB → YouTube Uploader  v4.49.40 PRO — Reliable Core      ║
 ║   سجل رفع آمن • سحب أوضح • إعدادات اعتماديات موحّدة         ║
 ╚══════════════════════════════════════════════════════════════╝
 """
@@ -2227,7 +2227,11 @@ def _facebook_watch_og_title(url, timeout=20, ydl_opts=None):
 def _prepare_facebook_title(title, source_names=(), remove_tags=False,
                             omit_source_page_name=True, preserve_facebook_title=False):
     if preserve_facebook_title:
-        return preserve_source_title(title)
+        # 4.49.40: الحفظ لا يعني نقل إشارات المصدر حرفياً؛ يُجرَّد العنوان
+        # المحفوظ من «فيسبوك» وعبارات النقل واسم الصفحة بجوار إشارة مصدر،
+        # وتبقى صياغته وكلماته وهاشتاجاته كما هي.
+        return ai_client.strip_source_mentions(
+            preserve_source_title(title), source_names)
     return prepare_public_title(
         title,
         source_names,
@@ -5117,12 +5121,12 @@ class App:
         self.preserve_facebook_title_var = tk.BooleanVar(value=True)
         ttk.Checkbutton(
             inn,
-            text="نقل عنوان Facebook كما هو إلى YouTube (افتراضي)",
+            text="نقل عنوان Facebook إلى YouTube دون إعادة صياغة (افتراضي)",
             variable=self.preserve_facebook_title_var,
         ).pack(anchor="w", pady=2)
         tk.Label(
             inn,
-            text="يحفظ صياغة العنوان واسم الصفحة والهاشتاجات؛ ويتجاوز التحسين والبادئة واللاحقة وإضافة #Shorts. عنوان يتجاوز 100 حرف يتوقف للمراجعة ولا يُقص تلقائياً.",
+            text="يحفظ صياغة العنوان والهاشتاجات مع تجريد إشارات المصدر (اسم الصفحة و«فيسبوك» وعبارات النقل)؛ ويتجاوز التحسين والبادئة واللاحقة وإضافة #Shorts. عنوان يتجاوز 100 حرف يتوقف للمراجعة ولا يُقص تلقائياً.",
             bg=CARD,
             fg=TXT2,
             font=FSM,

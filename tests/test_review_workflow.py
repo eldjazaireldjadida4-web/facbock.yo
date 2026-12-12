@@ -1136,8 +1136,11 @@ def test_upload_not_started_clears_intent_and_remains_retryable(review_cycle, mo
     assert final_queue["last_error"] == "لم يبدأ طلب الرفع"
 
 
-def test_preserved_facebook_title_bypasses_all_automatic_rewrites(review_cycle, monkeypatch):
+def test_preserved_facebook_title_bypasses_rewrites_except_source_stripping(review_cycle, monkeypatch):
     facebook_title = "شاهدوا الآن!!! #نهائي | Page"
+    # 4.49.40: الحفظ يتجاوز التحسين والبادئة واللاحقة و#Shorts، لكنه لم يعد
+    # يتجاوز تجريد إشارات المصدر — توقيع «| Page» يُحذف وتُطوى «!!!» إلى «!».
+    stripped_title = "شاهدوا الآن! #نهائي"
     review_cycle["settings"].update({
         "preserve_facebook_title": True,
         "title_optimize": True,
@@ -1193,8 +1196,8 @@ def test_preserved_facebook_title_bypasses_all_automatic_rewrites(review_cycle, 
     assert download_calls["args"][4] is False
     assert download_calls["args"][7] is False
     assert download_calls["kwargs"]["preserve_facebook_title"] is True
-    assert review_payloads[0]["title"] == facebook_title
-    assert upload_payloads[0]["title"] == facebook_title
+    assert review_payloads[0]["title"] == stripped_title
+    assert upload_payloads[0]["title"] == stripped_title
     assert upload_payloads[0]["preserve_facebook_title"] is True
 
 

@@ -205,6 +205,32 @@ _BIDI_MARKS = dict.fromkeys(map(ord, "\u200e\u200f\u202a\u202b\u202c\u202d\u202e
 # فيعاد توليد بيانات مخزّنة من صياغة أقدم بدل إعادة استخدامها حرفياً.
 METADATA_PROMPT_VERSION = "2"
 
+# ذيل مصدر محدود: كلمة إلى أربع كلمات بعد عبارة المصدر، ويتوقف قبل كلمات
+# تبدأ محتوى جديداً («عن المباراة»، «اليوم») أو علامة ترقيم، ولا يبتلع رقم
+# صفحة («من صفحة 5 من الكتاب» محتوى مشروع لا إشارة مصدر). الذيل اختياري
+# حتى تُحذف العبارة وحدها إن وقفت في نهاية السطر («منقول من»).
+_SOURCE_TAIL_STOPWORDS = (
+    "عن", "في", "إلى", "مع", "بعد", "قبل", "لكن", "حيث", "عندما", "بينما",
+    "أثناء", "و", "من", "على", "ثم", "اليوم", "الآن", "أمس", "غداً",
+    "هنا", "هناك", "هذا", "هذه", "ذلك", "تلك",
+)
+_SOURCE_TAIL_WORD = r"[^\s،,؛:.]+"
+_SOURCE_TAIL = (
+    r"(?:[ \t]+(?!(?:صفحة[ \t]*\d))" + _SOURCE_TAIL_WORD
+    + r"(?:[ \t]+(?!(?:" + "|".join(_SOURCE_TAIL_STOPWORDS) + r")\b)"
+    + _SOURCE_TAIL_WORD + r"){0,3})?"
+)
+_SOURCE_TAIL_EN_STOPWORDS = (
+    "about", "on", "in", "at", "by", "with", "after", "before", "but",
+    "when", "while", "then", "today", "now", "yesterday", "tomorrow",
+    "here", "there", "this", "that", "and", "or", "from", "to", "of",
+)
+_SOURCE_TAIL_EN = (
+    r"(?:[ \t]+" + _SOURCE_TAIL_WORD
+    + r"(?:[ \t]+(?!(?:" + "|".join(_SOURCE_TAIL_EN_STOPWORDS) + r")\b)"
+    + _SOURCE_TAIL_WORD + r"){0,3})?"
+)
+
 # عبارات تشير إلى المصدر (فيسبوك/صفحة المصدر/النقل) — تُحذف من البيانات
 # الوصفية الموجَّهة إلى YouTube حتى لو ذكرها النموذج أو التسمية الأصلية،
 # لأن الوصف يُكتب كأن الفيديو محتوى أصلي على يوتيوب قائم بذاته.
@@ -213,21 +239,21 @@ METADATA_PROMPT_VERSION = "2"
 _SOURCE_PHRASE_PATTERNS = tuple(
     re.compile(pattern, re.IGNORECASE)
     for pattern in (
-        r"منقول\s+(من|عن)\s+[^\n،,؛:.]*",
+        r"منقول\s+(من|عن)" + _SOURCE_TAIL,
         r"(?m)^\s*منقول\s*[:：-]?\s*",
-        r"نُ?قل\s+من\s+[^\n،,؛:.]*",
-        r"أعيد\s+نشره\s+(من|عن|عبر)\s+[^\n،,؛:.]*",
-        r"إعادة\s+نشر(ه)?\s+(من|عن|على|عبر)\s+[^\n،,؛:.]*",
-        r"منشور\s+(من|على|في)\s+[^\n،,؛:.]*",
-        r"من\s+صفحة\s+[^\n،,؛:.]*",
+        r"نُ?قل\s+من" + _SOURCE_TAIL,
+        r"أعيد\s+نشره\s+(من|عن|عبر)" + _SOURCE_TAIL,
+        r"إعادة\s+نشر(ه)?\s+(من|عن|على|عبر)" + _SOURCE_TAIL,
+        r"منشور\s+(من|على|في)" + _SOURCE_TAIL,
+        r"من\s+صفحة(?![ \t]*\d)" + _SOURCE_TAIL,
         r"(شاهد(?:وا)?|تابع(?:وا|ونا)?)\s+(على|في|عبر)\s+(فيسبوك|فيس\s*بوك|facebook)\b",
         r"(على|في|عبر|من)\s+(فيسبوك|فيس\s*بوك|facebook|fb)\b",
         r"صفحة\s+(فيسبوك|فيس\s*بوك|facebook)\b",
         r"(فيسبوك|فيس\s*بوك|facebook)\s+(صفحة|page|reel|reels|video|watch)\b",
         r"\b(via|on|from|shared\s+from|reposted\s+from)\s+facebook\b",
-        r"\b(reposted|shared)\s+(from|via|on)\s+[^\n,;:.]*",
+        r"\b(reposted|shared)\s+(from|via|on)" + _SOURCE_TAIL_EN,
         r"(?m)^\s*المصدر\s*[:：]\s*[^\n]*$",
-        r"فيسبوك|فيس\s*بوك|facebook",
+        r"فيسبوك|فيس\s*بوك|facebook|\bFB\b|ميتا",
     )
 )
 
@@ -251,6 +277,77 @@ def _page_name_pattern(name):
                        + "|".join(parts) + r")(?!\w)", re.IGNORECASE)
 
 
+# إشارات مصدر تجعل حذف اسم الصفحة آمناً (4.49.40): الاسم وحده قد يكون
+# موضوع المحتوى نفسه («كرة القدم: هدف رائع» مع صفحة اسمها «كرة القدم»)،
+# فيُحذف فقط بجوار إشارة مصدر — عبارة أو حرف جر قبله، أو «على فيسبوك»
+# بعده، أو كتوقيع أخير بعد فاصل («… | الوطنية TV») أو أول قبل فاصل.
+_PAGE_NAME_CUES_BEFORE = (
+    "من صفحة", "منقول من", "منقول عن", "نقل من", "أعيد نشره من",
+    "أعيد نشره عن", "أعيد نشره عبر", "إعادة نشر من", "إعادة نشر عن",
+    "إعادة نشر على", "إعادة نشر عبر", "منشور من", "منشور على",
+    "منشور في", "صفحة", "قناة", "بواسطة", "المصدر", "مصدر",
+    "من إنتاج", "إنتاج", "تقديم", "تابعوا", "تابعونا", "تابع",
+    "من", "عن", "على", "في", "عبر", "إلى", "ل", "ب", "ك", "و",
+)
+_PAGE_NAME_CUES_AFTER = ("على فيسبوك", "فيسبوك", "صفحة")
+_TRAILING_NAME_SEPARATORS = frozenset("|·•—–")
+_LEADING_NAME_SEPARATORS = frozenset("|·•")
+
+
+def _page_name_has_source_cue(text, match):
+    """هل اسم الصفحة المطابق بجوار إشارة مصدر؟ تُفحص الكلمات حوله."""
+    before = text[max(0, match.start() - 40):match.start()]
+    after = text[match.end():match.end() + 40]
+    # حرف جر/عطف ملتصق بالاسم مباشرة («للـوطنية»، «بالوطنية»).
+    if before and before[-1] in "وفبلك" \
+            and (len(before) < 2 or before[-2] not in " \t\n"):
+        return True
+    before_clean = before.rstrip()
+    if before_clean:
+        last_token = before_clean.rsplit(None, 1)[-1]
+        # حرف جر وحده قبل الاسم («ل»، «ب») أو ملتصق بكلمة إشارة
+        # («لصفحة»، «بالصفحة»): تُجرَّد البادئات الملتصقة وأداة التعريف
+        # قبل المقارنة حتى لا يفلت «لصفحة» من المطابقة.
+        core_token = last_token.lstrip("وفبلك")
+        if core_token.startswith("ال"):
+            core_token = core_token[2:]
+        if last_token in _PAGE_NAME_CUES_BEFORE \
+                or core_token in _PAGE_NAME_CUES_BEFORE:
+            return True
+        for cue in _PAGE_NAME_CUES_BEFORE:
+            if " " in cue and (before_clean == cue
+                               or before_clean.endswith(" " + cue)):
+                return True
+        # الاسم توقيع أخير بعد فاصل («… | الوطنية TV»).
+        if before_clean[-1] in _TRAILING_NAME_SEPARATORS:
+            return True
+    after_clean = after.lstrip()
+    if after_clean:
+        # الاسم توقيع أول قبل فاصل («الوطنية TV | هدف رائع»).
+        line_before = text[text.rfind("\n", 0, match.start()) + 1:match.start()]
+        if not line_before.strip() and after_clean[0] in _LEADING_NAME_SEPARATORS:
+            return True
+        for cue in _PAGE_NAME_CUES_AFTER:
+            if after_clean == cue or after_clean.startswith(cue + " ") \
+                    or after_clean.startswith(cue + "\n"):
+                return True
+    return False
+
+
+def _is_exact_page_name(tag, page_names):
+    """وسم يساوي اسم الصفحة حرفياً (بلا فراغات) يُسقط: الوسم هو الاسم نفسه
+    لا موضوعاً — أما وسم يحمل الاسم ضمن كلمات أخرى فيبقى لفحص الإشارات."""
+    key = re.sub(r"\s+", "", str(tag or "")).casefold()
+    if not key:
+        return False
+    names = page_names if isinstance(page_names, (list, tuple, set)) else [page_names]
+    for name in names:
+        raw = re.sub(r"\s+", "", str(name or "")).casefold()
+        if raw and raw == key:
+            return True
+    return False
+
+
 def _tidy_after_source_strip(text):
     """يلمّ ما يخلّفه الحذف: فراغات مزدوجة، ترقيم معلّق، وحروف جر يتيمة."""
     text = re.sub(r"\s+([.،,;:!?…])", r"\1", text)
@@ -258,11 +355,17 @@ def _tidy_after_source_strip(text):
     text = re.sub(r"([.،,;:!?…])\1+", r"\1", text)
     # حرف «ل» يتيم يخلّفه حذف اسم مسبوق به («شكراً للوطنية» ← «شكراً ل»).
     text = re.sub(r"(?<!\w)ل(?=\s|$)", " ", text)
+    # وسم وحيد «#» خلّفه حذف اسم وسم مصدر («#فيسبوك» ← «#») — ليس وسماً.
+    # «#» الملتصقة بكلمة («C#»، «#1») لا تُمسّ.
+    text = re.sub(r"(?<!\S)#(?=[\s,;:.!?…]|$)", " ", text)
     text = re.sub(r"\(\s*\)|\[\s*\]|\{\s*\}|«\s*»", "", text)
     lines = []
     for line in text.splitlines():
         line = re.sub(r"\s+", " ", line).strip(" \t·•|«»\"'\\-—_:؛,.…")
-        line = re.sub(r"\s+(من|عن|على|في|عبر|إلى|لـ)\s*$", "", line)
+        # «صفحة» يتيمة خلّفها حذف اسمها («شكراً لصفحة كرة القدم» ←
+        # «شكراً لصفحة»)؛ تُحذف قبل حروف الجر حتى لا يبقى «ل» معلّقة بعدها.
+        line = re.sub(r"(?:^|\s)ل*صفحة\s*$", "", line)
+        line = re.sub(r"\s+(من|عن|على|في|عبر|إلى|لـ|ل|و)\s*$", "", line)
         line = line.strip(" \t·•|«»\"'\\-—_:؛,.…")
         if line:
             lines.append(line)
@@ -285,7 +388,13 @@ def strip_source_mentions(text, page_names=None):
     for name in names:
         pattern = _page_name_pattern(name)
         if pattern is not None:
-            cleaned = pattern.sub(" ", cleaned)
+            # الاسم يُحذف فقط بجوار إشارة مصدر (4.49.40)؛ بلا إشارة يبقى
+            # لأنه قد يكون موضوع المحتوى نفسه لا ذكراً للمصدر.
+            source = cleaned
+            cleaned = pattern.sub(
+                lambda m: " " if _page_name_has_source_cue(source, m) else m.group(0),
+                source,
+            )
     return _tidy_after_source_strip(cleaned)
 
 
@@ -361,6 +470,8 @@ def clean_generated_tags(value, limit=METADATA_TAGS_MAX, max_chars=METADATA_TAGS
         tag = tag.lstrip("#").strip().strip("\"'«»").strip()
         tag = re.sub(r"\s+", " ", tag)
         tag = strip_source_mentions(tag, page_names)
+        if _is_exact_page_name(tag, page_names):
+            continue
         if not tag or len(tag) > 40:
             continue
         if tag.casefold() in _GENERIC_TAG_WORDS or tag.casefold() in _SOURCE_ONLY_TAG_WORDS \

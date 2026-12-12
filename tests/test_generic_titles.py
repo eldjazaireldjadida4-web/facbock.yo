@@ -50,7 +50,7 @@ def test_preserve_source_title_keeps_hashtags_page_name_and_punctuation():
     assert texttools.preserve_source_title(source) == source
 
 
-def test_download_video_preserve_mode_keeps_facebook_title_verbatim(tmp_path, monkeypatch):
+def test_download_video_preserve_mode_strips_source_signature_but_keeps_wording(tmp_path, monkeypatch):
     monkeypatch.setattr(app, "VIDEO_DIRECTORY", str(tmp_path / "out"))
     source = "شاهد الفيديو الآن!!! #نهائي | الوطنية TV"
     monkeypatch.setattr(app.yt_dlp, "YoutubeDL", _fake_ydl_factory(source, source))
@@ -59,7 +59,10 @@ def test_download_video_preserve_mode_keeps_facebook_title_verbatim(tmp_path, mo
         page_name="الوطنية TV",
         preserve_facebook_title=True,
     )
-    assert data["title"] == source
+    # 4.49.40: الحفظ لا يعني نقل توقيع المصدر حرفياً؛ يُجرَّد اسم الصفحة
+    # بعد الفاصل، وتبقى الصياغة والهاشتاج. تكرار علامة التعجب يُطوى إلى
+    # واحدة بتنظيف ما بعد التجريد (سلوك منظّف 4.49.39 نفسه).
+    assert data["title"] == "شاهد الفيديو الآن! #نهائي"
 
 
 def test_download_video_uses_real_title_when_extraction_returns_one(tmp_path, monkeypatch):

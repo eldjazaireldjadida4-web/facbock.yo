@@ -232,7 +232,9 @@ def test_ai_title_is_ignored_when_preservation_is_on(ai_cycle) -> None:
 
     _run_cycle(worker, _settings_for_ai(preserve_facebook_title=True))
 
-    assert ai_cycle["title"] == "عنوان المصدر من فيسبوك"
+    # 4.49.40: عنوان النموذج ما زال يُهمل مع الحفظ، لكن عنوان المصدر نفسه
+    # يُجرَّد من إشارات المصدر («من فيسبوك») بدل رفعه حرفياً.
+    assert ai_cycle["title"] == "عنوان المصدر"
     assert "وصف محسّن" in ai_cycle["desc"]
 
 
@@ -423,3 +425,84 @@ def test_stale_ai_cache_is_stripped_on_read(monkeypatch) -> None:
         "vid1": {**dirty, "_prompt_hash": current_fingerprint}}})
     fresh = worker._ai_metadata(item, video_data, settings)
     assert fresh["description"] == dirty["description"]
+
+
+# ─────────────────────────── 4.49.40: تجريد المصدر من العناوين المحفوظة والقاعدية ───────────────────────────
+def test_preserved_title_is_stripped_of_source_mentions() -> None:
+    # M1: العنوان المحفوظ «كما هو» لم يعد يمرّر إشارات المصدر إلى YouTube.
+    assert app._prepare_facebook_title(
+        "هدف على فيسبوك", preserve_facebook_title=True) == "هدف"
+    assert app._prepare_facebook_title(
+        "شاهد الفيديو الآن!!! #نهائي | الوطنية TV", ("الوطنية TV",),
+        preserve_facebook_title=True) == "شاهد الفيديو الآن! #نهائي"
+    # كلمات المحتوى المشروعة تبقى كما هي.
+    assert app._prepare_facebook_title(
+        "هدف رائع في الدقيقة 90", preserve_facebook_title=True) == \
+        "هدف رائع في الدقيقة 90"
+
+
+def test_rule_based_title_is_stripped_of_source_mentions() -> None:
+    # M1: المسار القاعدي كان يزيل اسم الصفحة فقط فيترك «منقول من صفحة :».
+    from texttools import prepare_public_title
+
+    assert prepare_public_title(
+        "منقول من صفحة الوطنية TV: هدف رائع", ("الوطنية TV",)) == "هدف رائع"
+    assert prepare_public_title(
+        "هدف رائع على فيسبوك", ("الوطنية TV",)) == "هدف رائع"
+    # اسم الصفحة وحده ما زال يتحول إلى العنوان البديل.
+    assert prepare_public_title("الوطنية TV", ["الوطنية TV"]) == "مقطع فيديو"
+
+
+def test_lone_hash_is_dropped_after_source_strip() -> None:
+    # L1: حذف وسم مصدر كان يترك «#» وحيدة معلّقة.
+    assert ai_client.clean_generated_description(
+        "ملخص المباراة. #فيسبوك #كرة #هدف") == "ملخص المباراة. #كرة #هدف"
+    assert ai_client.clean_generated_description(
+        "النتيجة 2-1 #facebook") == "النتيجة 2-1"
+    assert ai_client.clean_generated_title_text(
+        "هدف رائع #فيسبوك") == "هدف رائع"
+    # وسوم سليمة و«#» ملتصقة بكلمة لا تُمسّ.
+    assert "#كرة" in ai_client.clean_generated_description("ملخص. #كرة #هدف")
+    assert ai_client.strip_source_mentions("دورة C# للمبتدئين") == \
+        "دورة C# للمبتدئين"
+
+
+def test_source_phrase_tail_keeps_legitimate_content() -> None:
+    # L2: الذيل الجشع كان يبتلع المحتوى بعد العبارة.
+    assert ai_client.strip_source_mentions(
+        "تقرير منقول من الملعب عن المباراة") == "تقرير عن المباراة"
+    assert ai_client.strip_source_mentions(
+        "اقرأ من صفحة 5 من الكتاب") == "اقرأ من صفحة 5 من الكتاب"
+    # عبارات المصدر الحقيقية ما زالت تُجرَّد كاملة.
+    cleaned = ai_client.strip_source_mentions(
+        "منقول من صفحة الوطنية TV\nالنتيجة 2-1.", page_names="الوطنية TV")
+    assert "منقول" not in cleaned
+    assert "الوطنية" not in cleaned
+    assert "النتيجة 2-1" in cleaned
+    assert ai_client.strip_source_mentions(
+        "shared from the stadium about the match") == "about the match"
+
+
+def test_page_name_is_kept_without_a_source_cue() -> None:
+    # L3: اسم الصفحة قد يكون موضوع المحتوى نفسه لا ذكراً للمصدر.
+    assert ai_client.clean_generated_title_text(
+        "كرة القدم: هدف رائع", page_names="كرة القدم") == "كرة القدم: هدف رائع"
+    assert ai_client.clean_generated_title_text(
+        "شاهد TV الآن", page_names="TV") == "شاهد TV الآن"
+    # الاسم بجوار إشارة مصدر ما زال يُحذف، ولا تبقى «صفحة» يتيمة بعده.
+    assert ai_client.strip_source_mentions(
+        "شكرا لصفحة كرة القدم", page_names="كرة القدم") == "شكرا"
+    assert ai_client.strip_source_mentions(
+        "هدف رائع من الوطنية TV", page_names="الوطنية TV") == "هدف رائع"
+    assert ai_client.strip_source_mentions(
+        "شكرا ل" + "الوطنية TV" + " على الفيديو",
+        page_names="الوطنية TV") == "شكرا على الفيديو"
+
+
+def test_bare_fb_and_meta_are_stripped() -> None:
+    # L4: «FB» و«ميتا» وحدهما كانا يفلتان من التجريد.
+    assert ai_client.strip_source_mentions("بث FB مباشر الآن") == "بث مباشر الآن"
+    assert ai_client.strip_source_mentions("تابعوا ميتا للمزيد") == "تابعوا للمزيد"
+    # «FB» داخل كلمة أخرى لا تُمسّ.
+    assert ai_client.strip_source_mentions("تقرير FBI عن القضية") == \
+        "تقرير FBI عن القضية"

@@ -207,6 +207,13 @@ def prepare_public_title(title, source_names=(), remove_hashtags=False,
     if omit_source_page_name:
         result = re.sub(r"\s*[|·•]+\s*", " ", result).strip()
         result = re.sub(r"\s{2,}", " ", result)
+        # تجريد إشارات المصدر (4.49.40): العنوان القاعدي كان يزيل اسم الصفحة
+        # فقط فيبقي «على فيسبوك» و«منقول من صفحة»؛ والبديل «Facebook Reel»
+        # لا يُجرَّد لأنه يتحول إلى «مقطع فيديو» أدناه. الاستيراد مؤجل حتى
+        # يبقى استيراد هذه الوحدة آمناً بلا شبكة ولا إعدادات.
+        if result != "Facebook Reel":
+            from ai_client import strip_source_mentions
+            result = strip_source_mentions(result, source_names)
     if omit_source_page_name and (result == "Facebook Reel" or not result):
         return "مقطع فيديو"
     return result
