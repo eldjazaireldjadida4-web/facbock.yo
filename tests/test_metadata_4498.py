@@ -549,3 +549,44 @@ def test_long_page_name_leaves_no_residue() -> None:
         "تقرير منقول من الملعب عن المباراة") == "تقرير عن المباراة"
     assert ai_client.strip_source_mentions(
         "اقرأ من صفحة 5 من الكتاب") == "اقرأ من صفحة 5 من الكتاب"
+
+
+# ─────────────────────────── 4.49.42: فاصل مزدوج و«ميتا» الملتصقة وترقيم معلّق ───────────────────────────
+def test_double_separator_from_stripped_phrase_collapses() -> None:
+    # L1 (تدقيق 4.49.41): عبارة مصدر بين فاصلين كانت تترك مقطعاً فارغاً.
+    assert ai_client.clean_generated_title_text(
+        "هدف | منقول من الوطنية TV | ملخص",
+        page_names="الوطنية TV") == "هدف | ملخص"
+    assert ai_client.clean_generated_description(
+        "هدف | منقول من الوطنية TV | ملخص",
+        page_names="الوطنية TV") == "هدف | ملخص"
+    # فاصل وحيد بين محتوى باقٍ من الطرفين يبقى كما هو.
+    assert ai_client.strip_source_mentions(
+        "هدف رائع | ملخص المباراة") == "هدف رائع | ملخص المباراة"
+    assert ai_client.strip_source_mentions(
+        "هدف | ملخص | تفاصيل") == "هدف | ملخص | تفاصيل"
+
+
+def test_glued_preposition_meta_is_stripped() -> None:
+    # L2 (تدقيق 4.49.41): «وميتا» و«بميتا» كانتا تفلتان من حدّ الكلمة.
+    assert ai_client.strip_source_mentions("وميتا تنشر الخبر") == "تنشر الخبر"
+    assert ai_client.strip_source_mentions("بميتا للمزيد") == "للمزيد"
+    # الحدّ الأخير ما زال يحمي الكلمات المشروعة، والمستقلة تُجرَّد.
+    assert ai_client.strip_source_mentions("درس ميتافيزيقا للمبتدئين") == \
+        "درس ميتافيزيقا للمبتدئين"
+    assert ai_client.strip_source_mentions("حديث عن الميتا في الفلسفة") == \
+        "حديث عن الميتا في الفلسفة"
+    assert ai_client.strip_source_mentions("تابعوا ميتا للمزيد") == \
+        "تابعوا للمزيد"
+
+
+def test_dangling_punctuation_after_meta_strip_is_dropped() -> None:
+    # L3 (تدقيق 4.49.41): تجريد «ميتا» في حافة السطر كان يترك ترقيماً معلّقاً.
+    assert ai_client.strip_source_mentions("ميتا!") == ""
+    assert ai_client.clean_generated_title_text("ميتا! هدف رائع") == "هدف رائع"
+    assert ai_client.clean_generated_description(
+        "تابعوا ميتا، للمزيد من الأخبار") == "تابعوا للمزيد من الأخبار"
+    # ترقيم ملتصق بكلمة باقية مشروع ويبقى.
+    assert ai_client.strip_source_mentions("هدف رائع!") == "هدف رائع!"
+    assert ai_client.strip_source_mentions(
+        "هدف رائع، ملخص المباراة") == "هدف رائع، ملخص المباراة"
