@@ -590,3 +590,34 @@ def test_dangling_punctuation_after_meta_strip_is_dropped() -> None:
     assert ai_client.strip_source_mentions("هدف رائع!") == "هدف رائع!"
     assert ai_client.strip_source_mentions(
         "هدف رائع، ملخص المباراة") == "هدف رائع، ملخص المباراة"
+
+
+# ─────────────────────────── 4.49.43: «ميتا» الملتصقة بسلسلة حروف جر ───────────────────────────
+def test_double_glued_meta_is_stripped() -> None:
+    # L1 (تدقيق 4.49.42): سلسلة ملتصقة («وبالميتا»، «للميتا») كانت
+    # تفلت من حدّ الكلمة لأن النمط قبل حرف جر واحداً فقط.
+    assert ai_client.strip_source_mentions("وبالميتا تنشر الخبر") == "تنشر الخبر"
+    assert ai_client.strip_source_mentions("فبالميتا للمزيد") == "للمزيد"
+    assert ai_client.strip_source_mentions("وبميتا تنشر الخبر") == "تنشر الخبر"
+    assert ai_client.strip_source_mentions("للميتا تنشر الخبر") == "تنشر الخبر"
+    assert ai_client.strip_source_mentions("بالميتا للمزيد") == "للمزيد"
+    assert ai_client.strip_source_mentions("والميتا تنشر الخبر") == "تنشر الخبر"
+    assert ai_client.strip_source_mentions("كالميتا تنشر الخبر") == "تنشر الخبر"
+
+
+def test_double_glued_meta_keeps_legitimate_words() -> None:
+    # «ال» لا تُقبل إلا بعد حرف جر ملتصق: «الميتا» وحدها تبقى محمية،
+    # والحدّ الأخير يحمي الكلمات الأطول حتى مع سلسلة ملتصقة قبلها.
+    assert ai_client.strip_source_mentions("حديث عن الميتا في الفلسفة") == \
+        "حديث عن الميتا في الفلسفة"
+    assert ai_client.strip_source_mentions("درس ميتافيزيقا للمبتدئين") == \
+        "درس ميتافيزيقا للمبتدئين"
+    assert ai_client.strip_source_mentions("وميتافيزيقا حديثة") == \
+        "وميتافيزيقا حديثة"
+    assert ai_client.strip_source_mentions("وميتابوليزم الجسم") == \
+        "وميتابوليزم الجسم"
+    assert ai_client.strip_source_mentions("وبالميتافيزيقا نتحدث") == \
+        "وبالميتافيزيقا نتحدث"
+    assert ai_client.strip_source_mentions("للميتافيزيقا شرح مبسط") == \
+        "للميتافيزيقا شرح مبسط"
+    assert ai_client.strip_source_mentions("سميتا هدف رائع") == "سميتا هدف رائع"
