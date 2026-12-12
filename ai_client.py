@@ -206,15 +206,17 @@ _BIDI_MARKS = dict.fromkeys(map(ord, "\u200e\u200f\u202a\u202b\u202c\u202d\u202e
 METADATA_PROMPT_VERSION = "2"
 
 # ذيل مصدر محدود: كلمة إلى أربع كلمات بعد عبارة المصدر، ويتوقف قبل كلمات
-# تبدأ محتوى جديداً («عن المباراة»، «اليوم») أو علامة ترقيم، ولا يبتلع رقم
-# صفحة («من صفحة 5 من الكتاب» محتوى مشروع لا إشارة مصدر). الذيل اختياري
-# حتى تُحذف العبارة وحدها إن وقفت في نهاية السطر («منقول من»).
+# تبدأ محتوى جديداً («عن المباراة»، «اليوم») أو علامة ترقيم أو فاصل عنوان
+# («|»، «·»، «•»، «—»، «–» — ما بعد الفاصل محتوى العنوان لا اسم المصدر،
+# 4.49.41)، ولا يبتلع رقم صفحة («من صفحة 5 من الكتاب» محتوى مشروع لا
+# إشارة مصدر). الذيل اختياري حتى تُحذف العبارة وحدها إن وقفت في نهاية
+# السطر («منقول من»).
 _SOURCE_TAIL_STOPWORDS = (
     "عن", "في", "إلى", "مع", "بعد", "قبل", "لكن", "حيث", "عندما", "بينما",
     "أثناء", "و", "من", "على", "ثم", "اليوم", "الآن", "أمس", "غداً",
     "هنا", "هناك", "هذا", "هذه", "ذلك", "تلك",
 )
-_SOURCE_TAIL_WORD = r"[^\s،,؛:.]+"
+_SOURCE_TAIL_WORD = r"[^\s،,؛:.|·•—–]+"
 _SOURCE_TAIL = (
     r"(?:[ \t]+(?!(?:صفحة[ \t]*\d))" + _SOURCE_TAIL_WORD
     + r"(?:[ \t]+(?!(?:" + "|".join(_SOURCE_TAIL_STOPWORDS) + r")\b)"
@@ -253,7 +255,9 @@ _SOURCE_PHRASE_PATTERNS = tuple(
         r"\b(via|on|from|shared\s+from|reposted\s+from)\s+facebook\b",
         r"\b(reposted|shared)\s+(from|via|on)" + _SOURCE_TAIL_EN,
         r"(?m)^\s*المصدر\s*[:：]\s*[^\n]*$",
-        r"فيسبوك|فيس\s*بوك|facebook|\bFB\b|ميتا",
+        # «ميتا» كلمة مستقلة فقط (4.49.41): بلا حدّ كلمة كانت تضرب
+        # «ميتافيزيقا» و«الميتا» المشروعتين.
+        r"فيسبوك|فيس\s*بوك|facebook|\bFB\b|(?<!\w)ميتا(?!\w)",
     )
 )
 
@@ -372,6 +376,21 @@ def _tidy_after_source_strip(text):
     return "\n".join(lines)
 
 
+def _strip_page_names(text, names):
+    """يحذف اسم الصفحة بجوار إشارة مصدر فقط (4.49.40)؛ بلا إشارة يبقى
+    لأنه قد يكون موضوع المحتوى نفسه لا ذكراً للمصدر."""
+    cleaned = text
+    for name in names:
+        pattern = _page_name_pattern(name)
+        if pattern is not None:
+            source = cleaned
+            cleaned = pattern.sub(
+                lambda m: " " if _page_name_has_source_cue(source, m) else m.group(0),
+                source,
+            )
+    return cleaned
+
+
 def strip_source_mentions(text, page_names=None):
     """يحذف إشارات المصدر من نص موجَّه إلى YouTube: «فيسبوك» بأي حالة،
     واسم الصفحة عند معرفته، وعبارات مثل «من صفحة» و«منقول من» و«نُقل من»
@@ -382,19 +401,15 @@ def strip_source_mentions(text, page_names=None):
     if not text:
         return ""
     cleaned = unicodedata.normalize("NFC", str(text)).translate(_BIDI_MARKS)
+    names = page_names if isinstance(page_names, (list, tuple, set)) else [page_names]
+    # اسم الصفحة يُجرَّد قبل عبارات المصدر أيضاً (4.49.41): اسم أطول من
+    # ذيل العبارة المحدود (أربع كلمات) كان يترك بقايا جزئية لا يطابقها
+    # تجريد الاسم بعدها («القدم العالمية»). التجريد المبكر مشروط بإشارة
+    # المصدر نفسها، فلا يمسّ اسماً هو موضوع المحتوى.
+    cleaned = _strip_page_names(cleaned, names)
     for pattern in _SOURCE_PHRASE_PATTERNS:
         cleaned = pattern.sub(" ", cleaned)
-    names = page_names if isinstance(page_names, (list, tuple, set)) else [page_names]
-    for name in names:
-        pattern = _page_name_pattern(name)
-        if pattern is not None:
-            # الاسم يُحذف فقط بجوار إشارة مصدر (4.49.40)؛ بلا إشارة يبقى
-            # لأنه قد يكون موضوع المحتوى نفسه لا ذكراً للمصدر.
-            source = cleaned
-            cleaned = pattern.sub(
-                lambda m: " " if _page_name_has_source_cue(source, m) else m.group(0),
-                source,
-            )
+    cleaned = _strip_page_names(cleaned, names)
     return _tidy_after_source_strip(cleaned)
 
 

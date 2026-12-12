@@ -506,3 +506,46 @@ def test_bare_fb_and_meta_are_stripped() -> None:
     # «FB» داخل كلمة أخرى لا تُمسّ.
     assert ai_client.strip_source_mentions("تقرير FBI عن القضية") == \
         "تقرير FBI عن القضية"
+
+
+# ─────────────────────────── 4.49.41: ذيل الفاصل و«ميتا» والاسم الطويل ───────────────────────────
+def test_source_phrase_tail_stops_at_title_separator() -> None:
+    # L1 (تدقيق 4.49.40): «|» كانت تُحسب كلمة ذيل فيُبتلع ما بعدها من محتوى.
+    assert ai_client.strip_source_mentions(
+        "منقول من الوطنية TV | هدف رائع",
+        page_names="الوطنية TV") == "هدف رائع"
+    assert ai_client.strip_source_mentions(
+        "هدف رائع منقول من الوطنية TV | ملخص المباراة",
+        page_names="الوطنية TV") == "هدف رائع | ملخص المباراة"
+    assert ai_client.strip_source_mentions(
+        "shared from Sports Daily | best goal") == "best goal"
+    # فواصل أخرى توقف الذيل أيضاً.
+    assert ai_client.strip_source_mentions(
+        "منقول من الوطنية TV — هدف رائع",
+        page_names="الوطنية TV") == "هدف رائع"
+
+
+def test_meta_is_stripped_only_as_standalone_token() -> None:
+    # L4 (تدقيق 4.49.40): «ميتا» بلا حدّ كلمة كانت تضرب كلمات مشروعة.
+    assert ai_client.strip_source_mentions("درس ميتافيزيقا للمبتدئين") == \
+        "درس ميتافيزيقا للمبتدئين"
+    assert ai_client.strip_source_mentions("حديث عن الميتا في الفلسفة") == \
+        "حديث عن الميتا في الفلسفة"
+    # «ميتا» المستقلة ما زالت تُجرَّد.
+    assert ai_client.strip_source_mentions("تابعوا ميتا للمزيد") == \
+        "تابعوا للمزيد"
+
+
+def test_long_page_name_leaves_no_residue() -> None:
+    # L2 (تدقيق 4.49.40): اسم أطول من ذيل العبارة (أربع كلمات) كان يترك
+    # بقايا جزئية («القدم العالمية»).
+    long_name = "الصفحة الرسمية لأخبار كرة القدم العالمية"
+    assert ai_client.strip_source_mentions(
+        f"منقول من {long_name}", page_names=long_name) == ""
+    assert ai_client.strip_source_mentions(
+        f"هدف رائع منقول من {long_name}", page_names=long_name) == "هدف رائع"
+    # أمثلة L2 من تدقيق 4.49.39 ما زالت كما هي.
+    assert ai_client.strip_source_mentions(
+        "تقرير منقول من الملعب عن المباراة") == "تقرير عن المباراة"
+    assert ai_client.strip_source_mentions(
+        "اقرأ من صفحة 5 من الكتاب") == "اقرأ من صفحة 5 من الكتاب"
