@@ -1,6 +1,6 @@
 """
 ╔══════════════════════════════════════════════════════════════╗
-║   FB → YouTube Uploader  v4.49.45 PRO — Reliable Core      ║
+║   FB → YouTube Uploader  v4.49.46 PRO — Reliable Core      ║
 ║   سجل رفع آمن • سحب أوضح • إعدادات اعتماديات موحّدة         ║
 ╚══════════════════════════════════════════════════════════════╝
 """
@@ -157,6 +157,7 @@ from content_review_bridge import (
     validate_report as validate_content_review,
 )
 from diagnostic_report import write_diagnostic_report
+import bridge as bridge_module
 import updater
 from control_plane import (
     AutomationAlreadyRunning,
@@ -277,6 +278,7 @@ HISTORY_BACKUPS     = 3
 FAILED_QUEUE_MAX_AGE_DAYS = 14    # تقليم عناصر الفشل الأقدم من هذا العمر (v4.24)
 CHANNEL_INDEX_FILE  = _app_path("channel_video_index.json")
 RIGHTS_MANIFEST_FILE = _app_path("rights_manifest.json")
+BRIDGE_REPORTS_FILE = _app_path("bridge_reports.json")
 CHANNEL_INDEX_TTL_SECONDS = 24 * 60 * 60
 # بعد فشل تحديث فهرس القناة (مثلاً الشبكة مقطوعة) لا تُعاد المحاولة
 # لكل عنصر في الدورة؛ تُستخدم النسخة المحلية بهدوء حتى انقضاء هذه المدة.
@@ -1568,6 +1570,280 @@ def send_cycle_summary(ctx, settings, stats, log_cb=None):
     notify.send_cycle_summary(ctx, settings, stats, log_cb, send=send_telegram)
 
 # ════════════════════════════════════════════════════
+# BRIDGE — تقارير وتحكم آمن عبر Tailscale (المنطق معزول في bridge.py)
+# ════════════════════════════════════════════════════
+# الخادم يستمع على 127.0.0.1 فقط ويقف خلف `tailscale serve` (HTTPS على
+# اسم MagicDNS). لا نقطة رفع حي ولا كتابة إعدادات ولا تحكم ببوابة الحقوق:
+# القراءة (حالة/تقارير) + فحص جاهزية + دورة محاكاة قسرية فقط.
+
+_bridge_server = None
+_bridge_server_key = None
+_bridge_state_lock = threading.Lock()
+_bridge_dry_run_active = False
+
+
+def bridge_settings_from_config(cfg=None):
+    """يقرأ إعدادات الجسر من قسم [BRIDGE] مع افتراضيات آمنة (معطّل)."""
+    cfg = cfg if cfg is not None else config
+    try:
+        enabled = cfg.getboolean("BRIDGE", "ENABLED", fallback=False)
+    except (ValueError, configparser.Error):
+        enabled = False
+    try:
+        port = cfg.getint("BRIDGE", "PORT", fallback=bridge_module.DEFAULT_PORT)
+    except (ValueError, configparser.Error):
+        port = bridge_module.DEFAULT_PORT
+    try:
+        token = cfg.get("BRIDGE", "TOKEN", fallback="").strip()
+    except (ValueError, configparser.Error):
+        token = ""
+    return {"enabled": bool(enabled), "port": port, "token": token}
+
+
+def _bridge_history_videos(since_epoch):
+    """نتائج الفيديوهات من history.jsonl منذ بدء الدورة (أفضل جهد)."""
+    videos = []
+    try:
+        with open(HISTORY_FILE, encoding="utf-8") as source:
+            lines = source.readlines()[-500:]
+    except OSError:
+        return videos
+    for line in lines:
+        try:
+            entry = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(entry, dict):
+            continue
+        try:
+            stamp = datetime.fromisoformat(str(entry.get("ts") or ""))
+            if stamp.tzinfo is None:
+                stamp = stamp.replace(tzinfo=timezone.utc)
+            if stamp.timestamp() < since_epoch - 1:
+                continue
+        except ValueError:
+            continue
+        video = {
+            "title": entry.get("title", ""),
+            "status": entry.get("status", ""),
+            "page": entry.get("page", ""),
+        }
+        youtube_id = str(entry.get("youtube_id") or "").strip()
+        if youtube_id and extract_youtube_video_id(youtube_id) == youtube_id:
+            video["youtube_url"] = f"https://youtu.be/{youtube_id}"
+        if entry.get("error"):
+            video["error"] = entry["error"]
+        videos.append(video)
+    return videos[-bridge_module.MAX_REPORT_VIDEOS:]
+
+
+def record_bridge_cycle_report(ctx, settings, stats, cycle_started_epoch):
+    """يحفظ تقرير الدورة للجسر؛ فشله لا يكسر الدورة أبداً."""
+    try:
+        quota = ctx.get("quota") if isinstance(ctx, dict) else None
+        report = {
+            "started_at": datetime.fromtimestamp(
+                cycle_started_epoch, timezone.utc).isoformat(timespec="seconds"),
+            "finished_at": bridge_module.utc_now_iso(),
+            "dry_run": bool(settings.get("dry_run")),
+            "counts": {
+                "uploaded": stats.get("up_count", 0),
+                "failed": stats.get("fail_count", 0),
+                "pending": stats.get("pending", 0),
+                "dry_run": stats.get("dry_count", 0),
+            },
+            "quota": {
+                "used": getattr(quota, "used", 0),
+                "limit": getattr(quota, "daily_limit", 0),
+            },
+            "videos": _bridge_history_videos(cycle_started_epoch),
+            "errors": [],
+        }
+        bridge_module.record_cycle_report(BRIDGE_REPORTS_FILE, report)
+    except Exception:
+        logging.exception("تعذر تسجيل تقرير دورة الجسر")
+
+
+def _bridge_status_payload(is_busy_cb=None):
+    """حالة آمنة للقراءة: بلا أسرار ولا مسارات اعتماد ولا قيم إعدادات حساسة."""
+    try:
+        queue_size = len(load_failed_queue())
+    except Exception:
+        queue_size = None
+    try:
+        totals = load_stats()
+    except Exception:
+        totals = {}
+    reports = bridge_module.load_cycle_reports(BRIDGE_REPORTS_FILE, 1)
+    last_cycle = None
+    if reports:
+        latest = reports[0]
+        last_cycle = {
+            "finished_at": latest.get("finished_at", ""),
+            "dry_run": latest.get("dry_run", False),
+            "counts": latest.get("counts", {}),
+        }
+    busy = _bridge_dry_run_active
+    if is_busy_cb is not None:
+        try:
+            busy = busy or bool(is_busy_cb())
+        except Exception:
+            pass
+    try:
+        dry_run_flag = config.getboolean("SETTINGS", "DRY_RUN", fallback=False)
+    except (ValueError, configparser.Error):
+        dry_run_flag = False
+    try:
+        review_flag = config.getboolean("STUDIO", "REVIEW_BEFORE_UPLOAD", fallback=True)
+    except (ValueError, configparser.Error):
+        review_flag = True
+    return {
+        "app": "facbock.yo",
+        "version": __version__,
+        "cycle_running": bool(busy),
+        "queue_size": queue_size,
+        "dry_run": bool(dry_run_flag),
+        "rights_gate_mode": (
+            config.get("STUDIO", "RIGHTS_GATE_MODE", fallback="strict").strip() or "strict"
+        ).lower(),
+        "review_before_upload": bool(review_flag),
+        "totals": {
+            "uploaded": totals.get("total_uploaded", 0),
+            "failed": totals.get("total_failed", 0),
+            "cycles": totals.get("cycles", 0),
+        },
+        "last_cycle": last_cycle,
+    }
+
+
+def _bridge_preflight_payload():
+    """فحص الجاهزية نفسه الذي يشغّله --preflight، بصيغة منظمة منقّحة."""
+    settings = build_cli_settings()
+    code, report, errors = _collect_cli_preflight(settings)
+    return {
+        "ok": code == 0,
+        "code": code,
+        "errors": [redact_sensitive_text(error)[:500] for error in errors],
+        "report": redact_sensitive_text(report)[:4000],
+    }
+
+
+def _bridge_dry_run_action(is_busy_cb=None):
+    """يبدأ دورة محاكاة واحدة قسرية؛ يعيد (حالة HTTP، حمولة).
+
+    DRY_RUN يُفرض هنا في الخادم بعد بناء الإعدادات من config.ini؛ جسم
+    الطلب لا يصل إلى هنا أصلاً، فلا يستطيع تعطيل المحاكاة أو تغيير
+    بوابة الحقوق أو أي إعداد. بوابة الحقوق تبقى كما هي في الإعدادات.
+    """
+    global _bridge_dry_run_active
+    with _bridge_state_lock:
+        if _bridge_dry_run_active:
+            return 409, {"error": "cycle_already_running"}
+        if is_busy_cb is not None:
+            try:
+                if is_busy_cb():
+                    return 409, {"error": "cycle_already_running"}
+            except Exception:
+                pass
+        try:
+            probe = AutomationRunLock(
+                os.path.join(APP_DIRECTORY, ".automation.lock")).acquire()
+        except AutomationAlreadyRunning:
+            return 409, {"error": "cycle_already_running"}
+        except Exception:
+            logging.exception("تعذر فحص قفل التشغيل قبل محاكاة الجسر")
+            return 500, {"error": "internal"}
+        probe.release()
+        _bridge_dry_run_active = True
+
+    def worker():
+        global _bridge_dry_run_active
+        try:
+            settings = build_cli_settings()
+            settings["dry_run"] = True
+            settings["review_before_upload"] = False
+            settings["cli_mode"] = True
+            pages = [p for p in load_pages() if p.get("enabled", True)]
+            if not pages:
+                logging.warning("محاكاة الجسر: لا توجد صفحات مفعّلة في pages.json")
+                return
+            shim = object.__new__(App)
+            shim._stop = threading.Event()
+            shim._uiq = _CLIEventSink()
+            shim._logq = queue.Queue()
+            shim.stats = load_stats()
+            shim._last_rights_form = None
+            shim._run_review_count = 0
+            cli_logger = _configure_cli_logger()
+
+            def bridge_log(msg, replace_last=False):
+                msg = redact_sensitive_text(msg)
+                stamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                print(f"[{stamp}] {msg}", flush=True)
+                cli_logger.info("%s", msg)
+
+            shim._log = bridge_log
+            App._worker(shim, pages, settings, watch_mode=False)
+        except Exception:
+            logging.exception("فشلت دورة محاكاة الجسر")
+        finally:
+            with _bridge_state_lock:
+                _bridge_dry_run_active = False
+
+    threading.Thread(target=worker, daemon=True, name="facbock-bridge-dry-run").start()
+    return 202, {"accepted": True, "dry_run": True,
+                 "detail": "بدأت دورة محاكاة واحدة؛ النتيجة في /reports/latest عند اكتمالها."}
+
+
+def sync_bridge_server(is_busy_cb=None, log_cb=None, force_enable=False):
+    """يبدأ/يوقف/يعيد تشغيل الجسر ليطابق الإعدادات؛ يعيد (الخادم، الخطأ).
+
+    معطّل افتراضياً، ويرفض البدء برمز قصير. إعادة النداء بالإعدادات نفسها
+    لا تفعل شيئاً؛ أي تغيير في التفعيل/المنفذ/الرمز يعيد التشغيل.
+    """
+    global _bridge_server, _bridge_server_key
+    settings = bridge_settings_from_config()
+    enabled = bool(settings["enabled"] or force_enable)
+    key = (enabled, settings["port"], settings["token"])
+    with _bridge_state_lock:
+        if _bridge_server is not None and _bridge_server.running and key == _bridge_server_key:
+            return _bridge_server, None
+        if _bridge_server is not None:
+            _bridge_server.stop()
+            _bridge_server = None
+            _bridge_server_key = None
+        if not enabled:
+            return None, None
+        errors = bridge_module.bridge_config_errors(True, settings["port"], settings["token"])
+        if errors:
+            return None, "؛ ".join(errors)
+        server = bridge_module.BridgeServer(
+            token=settings["token"],
+            port=settings["port"],
+            status_provider=lambda: _bridge_status_payload(is_busy_cb),
+            preflight_runner=_bridge_preflight_payload,
+            dry_run_runner=lambda: _bridge_dry_run_action(is_busy_cb),
+            reports_path=BRIDGE_REPORTS_FILE,
+            log_cb=log_cb,
+        )
+        try:
+            server.start()
+        except OSError as error:
+            return None, f"تعذر بدء جسر التقارير على المنفذ {settings['port']}: {error}"
+        _bridge_server = server
+        _bridge_server_key = key
+        return server, None
+
+
+def stop_bridge_server():
+    global _bridge_server, _bridge_server_key
+    with _bridge_state_lock:
+        if _bridge_server is not None:
+            _bridge_server.stop()
+            _bridge_server = None
+            _bridge_server_key = None
+
+# ════════════════════════════════════════════════════
 # HELPERS — CORE LOGIC
 # ════════════════════════════════════════════════════
 # (منطق الروابط معزول في fburls.py، وتصنيف أخطاء الرفع في uploaderrors.py)
@@ -2816,6 +3092,7 @@ class App:
         self._build_nb()
         self._build_footer()
         self._load_ui_settings()
+        self._sync_bridge_from_ui()
         self._sweep_stale_downloads()
         self._poll()
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
@@ -3033,6 +3310,9 @@ class App:
             ("STUDIO", "TELEGRAM_TOKEN"): g(self.tg_token_e),
             ("STUDIO", "TELEGRAM_CHAT_ID"): g(self.tg_chat_e),
             ("STUDIO", "TELEGRAM_ERRORS"): b(self.tg_errors_var),
+            ("BRIDGE", "ENABLED"): b(self.bridge_enabled_var),
+            ("BRIDGE", "PORT"): g(self.bridge_port_e),
+            ("BRIDGE", "TOKEN"): g(self.bridge_token_e),
             ("STUDIO", "PG_SCROLL"): g(self.pg_scroll),
             ("STUDIO", "PG_LIMIT"): g(self.pg_limit),
             ("AI", "ENABLED"): b(self.ai_enabled_var),
@@ -3046,6 +3326,51 @@ class App:
             ("SAFETY", "CUTTER_PYTHON"): self.cutter_python_var.get().strip(),
         }
 
+    def _bridge_is_busy(self):
+        return bool(self._watching or (self._thread is not None and self._thread.is_alive()))
+
+    def _sync_bridge_from_ui(self):
+        """يطابق خادم الجسر مع الإعدادات المحفوظة ويحدّث مؤشر الحالة."""
+        if getattr(self, "_closing", False):
+            return
+        server, error = sync_bridge_server(
+            is_busy_cb=self._bridge_is_busy, log_cb=self._log)
+        label = getattr(self, "bridge_status_lbl", None)
+        if label is None:
+            return
+        if error:
+            label.config(text=f"الجسر متوقف: {error}", fg=ERR)
+            self._log(f"تعذر بدء جسر التقارير: {error}")
+        elif server is not None and server.running:
+            label.config(
+                text=f"الجسر يعمل على 127.0.0.1:{server.port} — اعرضه بـ tailscale serve.",
+                fg=SUCCESS)
+        else:
+            label.config(text="الجسر متوقف.", fg=TXT2)
+
+    def _generate_bridge_token(self):
+        token = bridge_module.generate_token()
+        self.bridge_token_e.delete(0, "end")
+        if hasattr(self.bridge_token_e, "_on"):
+            self.bridge_token_e._on = False
+        self.bridge_token_e.config(fg=TXT)
+        self.bridge_token_e.insert(0, token)
+        try:
+            self.root.clipboard_clear()
+            self.root.clipboard_append(token)
+        except Exception:
+            pass
+        self._log("وُلّد رمز جسر جديد ونُسخ إلى الحافظة؛ احفظ الإعدادات لتفعيله.")
+        messagebox.showinfo(
+            "رمز الجسر",
+            "وُلّد رمز جديد ونُسخ إلى الحافظة:\n\n"
+            f"{token}\n\n"
+            "احفظ الإعدادات، ثم أدخل الرمز في Muse عبر بطاقة الاعتماد "
+            "الآمنة فقط — لا تلصقه في المحادثة أبداً. توليد رمز جديد "
+            "يبطل القديم فور حفظه.",
+            parent=self.root,
+        )
+
     def _save_ui_settings(self):
         try:
             saved = save_ui_values(
@@ -3055,6 +3380,7 @@ class App:
                 self._log("تعذر حفظ الإعدادات في config.ini؛ لم يبدأ التشغيل.")
                 return False
             self._log("حُفظت الإعدادات المحلية.")
+            self._sync_bridge_from_ui()
             return True
         except Exception as error:
             safe_error = redact_sensitive_text(error)
@@ -3269,6 +3595,12 @@ class App:
                     text(self.tg_chat_e, v)
                 elif (section, key) == ("STUDIO", "TELEGRAM_ERRORS"):
                     onoff(self.tg_errors_var, v)
+                elif (section, key) == ("BRIDGE", "ENABLED"):
+                    onoff(self.bridge_enabled_var, v)
+                elif (section, key) == ("BRIDGE", "PORT"):
+                    text(self.bridge_port_e, v)
+                elif (section, key) == ("BRIDGE", "TOKEN"):
+                    text(self.bridge_token_e, v)
                 elif (section, key) == ("STUDIO", "PG_SCROLL"):
                     text(self.pg_scroll, v)
                 elif (section, key) == ("STUDIO", "PG_LIMIT"):
@@ -3362,6 +3694,7 @@ class App:
         if self._closing:
             return
         self._closing = True
+        stop_bridge_server()
         self._cancel_poll()
         self._stop.set()
         self._cancel_pending_review()
@@ -4034,6 +4367,36 @@ class App:
         self.tg_token_e = PEntry(r3, width=45, show="•"); self.tg_token_e.pack(side="left", padx=8, ipady=4)
         tk.Label(r3, text="Chat ID:", bg=CARD, fg=TXT).pack(side="left")
         self.tg_chat_e = PEntry(r3, width=15); self.tg_chat_e.pack(side="left", padx=8, ipady=4)
+
+        sec(out, "جسر التقارير والتحكم الآمن عبر Tailscale (اختياري)", "")
+        c4 = mk_card(out); c4.pack(fill="x", pady=(0, 10))
+        inn4 = tk.Frame(c4, bg=CARD, padx=14, pady=12); inn4.pack(fill="x")
+        self.bridge_enabled_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(
+            inn4,
+            text="تفعيل الجسر المحلي (تقارير + فحص جاهزية + محاكاة فقط؛ لا رفع حي عن بُعد)",
+            variable=self.bridge_enabled_var,
+        ).pack(anchor="w")
+        r4 = tk.Frame(inn4, bg=CARD); r4.pack(fill="x", pady=6)
+        tk.Label(r4, text="المنفذ المحلي:", bg=CARD, fg=TXT).pack(side="left")
+        self.bridge_port_e = PEntry(r4, width=8); self.bridge_port_e.insert(0, "8765")
+        self.bridge_port_e.pack(side="left", padx=8, ipady=4)
+        tk.Label(r4, text="رمز الجسر:", bg=CARD, fg=TXT).pack(side="left", padx=(16, 0))
+        self.bridge_token_e = PEntry(r4, width=34, show="•")
+        self.bridge_token_e.pack(side="left", padx=8, ipady=4)
+        Btn(r4, "توليد رمز", self._generate_bridge_token, "#00695c").pack(side="left", padx=6)
+        self.bridge_status_lbl = tk.Label(
+            inn4, text="الجسر متوقف.", bg=CARD, fg=TXT2, font=FSM,
+            wraplength=820, justify="left",
+        )
+        self.bridge_status_lbl.pack(anchor="w", pady=(2, 0))
+        tk.Label(
+            inn4,
+            text=("يستمع على 127.0.0.1 فقط؛ اعرضه بـ tailscale serve عبر HTTPS على اسم MagicDNS. "
+                  "أدخل الرمز في Muse عبر بطاقة الاعتماد الآمنة فقط — لا تلصقه في المحادثة أبداً. "
+                  "الدليل الكامل: docs/bridge-tailscale.md"),
+            bg=CARD, fg=TXT2, font=FSM, wraplength=820, justify="left",
+        ).pack(anchor="w", pady=(4, 0))
 
         sec(out, "الصيانة", "")
         c5 = mk_card(out); c5.pack(fill="x")
@@ -7703,6 +8066,12 @@ class App:
              "dry_run": dry_count > 0},
             self._log,
         )
+        record_bridge_cycle_report(
+            ctx, settings,
+            {"up_count": up_count, "fail_count": fail_count,
+             "pending": len(failed_q), "dry_count": dry_count},
+            cycle_started,
+        )
         self._safe_quit_driver(driver)
         return up_count, fail_count
 
@@ -8515,6 +8884,9 @@ UI_KEYS = [
 
     ("SAFETY", "CUTTER_ROOT", ""),
     ("SAFETY", "CUTTER_PYTHON", ""),
+    ("BRIDGE", "ENABLED", "false"),
+    ("BRIDGE", "PORT", "8765"),
+    ("BRIDGE", "TOKEN", ""),
 ]
 
 def load_ui_values(config_path=None):
@@ -8696,7 +9068,8 @@ class _CLIEventSink:
             self.result = event[1]
 
 
-def _run_cli_preflight(settings):
+def _collect_cli_preflight(settings):
+    """يجمع فحص الجاهزية كاملاً ويعيد (الرمز، التقرير، الأخطاء) بلا طباعة."""
     token_candidates = _youtube_token_paths(settings["account"])
     token_path = token_candidates[0]
     for candidate in token_candidates[:2]:
@@ -8740,6 +9113,11 @@ def _run_cli_preflight(settings):
     if errors:
         report = f"{report}\n\nإعدادات التشغيل الآلي:\n" + "\n".join(f"• {error}" for error in errors)
         code = 2
+    return code, report, errors
+
+
+def _run_cli_preflight(settings):
+    code, report, _errors = _collect_cli_preflight(settings)
     print(report)
     logger = _configure_cli_logger()
     for line in report.splitlines():
@@ -8826,6 +9204,11 @@ def run_cli(dry_run=False, once=False, preflight_only=False):
         print("أُوقف التشغيل قبل الرفع لأن فحص الجاهزية لم يجتز.")
         return preflight_code
     settings["cli_mode"] = True
+    bridge_server, bridge_error = sync_bridge_server()
+    if bridge_error:
+        print(f"تنبيه: لم يبدأ جسر التقارير: {bridge_error}")
+    elif bridge_server is not None:
+        print(f" جسر التقارير يعمل على 127.0.0.1:{bridge_server.port}")
     print("═══════════════════════════════════════════")
     print(f" FB → YouTube v{__version__} PRO — وضع سطر الأوامر")
     mode = "تشغيل مرة واحدة" if once else f"المراقبة كل {settings['interval_minutes']} دقيقة"
@@ -8842,7 +9225,33 @@ def run_cli(dry_run=False, once=False, preflight_only=False):
         print("\nأُوقف بواسطة المستخدم (Ctrl+C)")
         shim._stop.set()
         interrupted = True
+    finally:
+        stop_bridge_server()
     return automation_exit_code(shim._uiq.result, interrupted=interrupted)
+
+
+def run_bridge_cli():
+    """تشغيل جسر التقارير وحده في المقدمة (للاختبار أو جهاز بلا واجهة).
+
+    يفرض التفعيل لكنه يحترم شرط الرمز: بلا رمز قوي في [BRIDGE] يرفض
+    البدء. لا دورات تلقائية هنا؛ المحاكاة والفحص يأتيان عبر الجسر فقط.
+    """
+    server, error = sync_bridge_server(force_enable=True)
+    if error or server is None:
+        print(f"تعذر بدء جسر التقارير: {error or 'إعدادات غير صالحة.'}")
+        print("فعّل [BRIDGE] في config.ini وولّد رمزاً قوياً من الواجهة أولاً.")
+        return 2
+    print(f"جسر التقارير يعمل على 127.0.0.1:{server.port} — للإيقاف: Ctrl+C")
+    print("اعرضه عبر: tailscale serve --bg http://127.0.0.1:"
+          f"{server.port}")
+    try:
+        while server.running:
+            time.sleep(0.5)
+    except KeyboardInterrupt:
+        print("\nأُوقف بواسطة المستخدم (Ctrl+C)")
+    finally:
+        stop_bridge_server()
+    return 0
 
 def _validate_receipts_store(value):
     """يطابق فحوص load_upload_receipts البنيوية حرفياً."""
@@ -9022,11 +9431,18 @@ def main(argv=None):
     parser.add_argument("--dry-run", action="store_true", help="محاكاة دون رفع؛ يتطلب --cli")
     parser.add_argument("--preflight", action="store_true", help="فحص كل متطلبات التشغيل دون سحب أو رفع")
     parser.add_argument(
+        "--bridge",
+        action="store_true",
+        help="تشغيل جسر التقارير المحلي وحده في المقدمة (يتطلب رمزاً قوياً في [BRIDGE])",
+    )
+    parser.add_argument(
         "--repair-state",
         action="store_true",
         help="عزل ملفات الحالة التالفة (نسخة .corrupt-*) حتى تعمل الواجهة من جديد",
     )
     args = parser.parse_args(argv)
+    if args.bridge and (args.cli or args.once or args.dry_run or args.preflight or args.repair_state):
+        parser.error("--bridge cannot be combined with --cli, --once, --dry-run, --preflight, or --repair-state")
     if args.repair_state and (args.cli or args.once or args.dry_run or args.preflight):
         parser.error("--repair-state cannot be combined with --cli, --once, --dry-run, or --preflight")
     if args.preflight and (args.cli or args.once or args.dry_run):
@@ -9035,6 +9451,8 @@ def main(argv=None):
         parser.error("--dry-run and --once require --cli")
     if args.repair_state:
         return _repair_state_cli()
+    if args.bridge:
+        return run_bridge_cli()
     if args.preflight:
         return run_cli(preflight_only=True)
     if args.cli:

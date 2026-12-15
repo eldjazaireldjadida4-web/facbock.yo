@@ -41,6 +41,7 @@ BOOLEAN_SETTINGS = (
     ("AI", "TRANSCRIBE_LOCAL"),
     ("SAFETY", "ENABLED"),
     ("SAFETY", "ALLOW_PUBLIC_AUTOMATION"),
+    ("BRIDGE", "ENABLED"),
 )
 
 INTEGER_RANGES = {
@@ -66,6 +67,7 @@ INTEGER_RANGES = {
     ("STUDIO", "SCHEDULE_MAX"): (1, 10080),
     ("STUDIO", "MIN_DURATION"): (0, 43200),
     ("STUDIO", "MAX_DURATION"): (0, 43200),
+    ("BRIDGE", "PORT"): (1024, 65535),
 }
 
 # معرّفات تصنيفات YouTube المقبولة؛ أي رقم آخر يُرفض بـ400 invalidCategory.
@@ -212,6 +214,15 @@ def validate_configuration(cfg: configparser.ConfigParser) -> list[str]:
         "rights_operator_statement": _get(cfg, "STUDIO", "RIGHTS_OPERATOR_STATEMENT"),
         "rights_operator_evidence": _get(cfg, "STUDIO", "RIGHTS_OPERATOR_EVIDENCE"),
     }))
+    # جسر التقارير: مفعّلاً بلا رمز قوي يعني واجهة تحكم مكشوفة؛ ارفض الحفظ.
+    if _boolean(cfg, "BRIDGE", "ENABLED", False):
+        from bridge import MIN_TOKEN_LENGTH
+
+        if len(_get(cfg, "BRIDGE", "TOKEN")) < MIN_TOKEN_LENGTH:
+            errors.append(
+                f"BRIDGE.TOKEN قصير أو فارغ؛ ولّد رمزاً من الواجهة "
+                f"({MIN_TOKEN_LENGTH} محرفاً فأكثر) قبل تفعيل الجسر."
+            )
     return list(dict.fromkeys(errors))
 
 

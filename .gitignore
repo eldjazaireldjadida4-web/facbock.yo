@@ -17,6 +17,7 @@ channel_video_index.json
 rights_manifest.json
 pages.json
 history.jsonl
+bridge_reports.json
 failed_queue.json
 ui_settings.json
 .automation.lock
