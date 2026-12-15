@@ -197,3 +197,34 @@ def test_rule_based_title_paths_reject_digit_only_titles():
     assert texttools.optimize_title("هدف في الدقيقة 90", duration=30) == \
         "هدف في الدقيقة 90 #Shorts"
     assert texttools.prepare_public_title("ملخص 2026") == "ملخص 2026"
+
+
+# ─────────────────── 4.49.45: البديل العام لا يختبئ خلف قالب العنوان ───────────────────
+def test_placeholder_title_not_composed_with_template():
+    # تدقيق 4.49.44 (L1): بادئة/لاحقة القالب كانت تركّب البديل العام
+    # («ملخص Facebook Reel #Shorts») فيمر من بوابة العناوين العامة
+    # ويُرفع نص بديل؛ الآن البديل يُعاد وحده فيبقى عاماً ويُحجز.
+    for raw in ("12345", ""):
+        for kwargs in ({"prefix": "ملخص"}, {"suffix": "جديد"},
+                       {"prefix": "ملخص المباراة", "suffix": "جديد"}):
+            optimized = texttools.optimize_title(raw, duration=30, **kwargs)
+            assert optimized == "Facebook Reel", (raw, kwargs, optimized)
+            assert texttools.is_generic_title(optimized) is True
+
+
+def test_composed_placeholder_titles_are_generic():
+    # حتى لو وصل عنوان مركّب بالبديل من مسار آخر (يدوي/محفوظ/نموذج)
+    # فبوابة العناوين العامة تتعرف عليه ولو مع قالب متعدد الكلمات.
+    for value in ("ملخص Facebook Reel #Shorts", "Facebook Reel جديد #Shorts",
+                  "ملخص المباراة Facebook Reel #Shorts", "ملخص مقطع فيديو",
+                  "Facebook Reels"):
+        assert texttools.is_generic_title(value) is True, value
+
+
+def test_template_still_composes_legitimate_titles():
+    assert texttools.optimize_title("هدف رائع", duration=30,
+                                    prefix="ملخص") == "ملخص هدف رائع #Shorts"
+    assert texttools.optimize_title("هدف رائع", duration=90,
+                                    suffix="جديد") == "هدف رائع جديد"
+    assert texttools.is_generic_title("ملخص هدف رائع #Shorts") is False
+    assert texttools.is_generic_title("هدف في الدقيقة 90") is False

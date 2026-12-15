@@ -644,3 +644,26 @@ def test_triple_glued_meta_keeps_legitimate_words() -> None:
         "وللميتابوليزم شرح"
     assert ai_client.strip_source_mentions("حديث عن الميتا في الفلسفة") == \
         "حديث عن الميتا في الفلسفة"
+
+
+# ─────────────────────────── 4.49.45: «ميتا» الملتصقة بسلسلة رباعية ───────────────────────────
+def test_quadruple_glued_meta_is_stripped() -> None:
+    # تدقيق 4.49.44 (L2): السلسلة الرباعية كانت تفلت لأن النمط قبل
+    # ثلاثة حروف ملتصقة كحد أقصى؛ و«وباللميتا» فيها «ال» وسط السلسلة.
+    assert ai_client.strip_source_mentions("وفللميتا تنشر الخبر") == "تنشر الخبر"
+    assert ai_client.strip_source_mentions("وباللميتا تنشر") == "تنشر"
+    assert ai_client.strip_source_mentions("فوللميتا تنشر الخبر") == "تنشر الخبر"
+    assert ai_client.strip_source_mentions("فباللميتا للمزيد") == "للمزيد"
+
+
+def test_quadruple_glued_meta_keeps_legitimate_words() -> None:
+    # الحدّ الأخير يحمي الكلمات الأطول حتى مع سلسلة رباعية قبلها،
+    # و«الميتا» وحدها تبقى محمية كما في 4.49.43.
+    assert ai_client.strip_source_mentions("وفللميتافيزيقا شرح") == \
+        "وفللميتافيزيقا شرح"
+    assert ai_client.strip_source_mentions("وباللميتابوليزم شرح") == \
+        "وباللميتابوليزم شرح"
+    assert ai_client.strip_source_mentions("وباللميتافيزيقا شرح") == \
+        "وباللميتافيزيقا شرح"
+    assert ai_client.strip_source_mentions("حديث عن الميتا في الفلسفة") == \
+        "حديث عن الميتا في الفلسفة"

@@ -256,6 +256,13 @@ def optimize_title(raw_title, page_name="", duration=0, prefix="", suffix="",
         if not title or not _has_title_letters(title):
             title = "Facebook Reel"
 
+    if title == "Facebook Reel":
+        # البديل العام يُعاد وحده بلا قالب بادئة/لاحقة ولا #Shorts
+        # (4.49.45): تركيبه مع قالب («ملخص Facebook Reel #Shorts»)
+        # كان يخفيه عن بوابة العناوين العامة فيُرفع نص بديل إلى
+        # يوتيوب. وحده يبقى عاماً فتشتغل البدائل والمراجعة.
+        return title
+
     if auto_shorts and duration and 0 < duration <= 60 \
             and not re.search(r"#shorts\b", f"{title} {suffix}", re.IGNORECASE):
         suffix = f"{suffix} #Shorts".strip()
@@ -392,13 +399,26 @@ GENERIC_TITLE_VALUES = frozenset({
 })
 
 
+# عبارتا البديل العام الداخلي («Facebook Reel» من التحسين القاعدي
+# و«مقطع فيديو» من prepare_public_title) ليستا محتوى عنوان مشروعاً؛
+# وجود أيٍّ منهما كلمةً مستقلة داخل عنوان مركّب («ملخص Facebook Reel
+# #Shorts») يعني أن العنوان الحقيقي غائب وأن القالب أخفى البديل عن
+# فحص المطابقة التامة، فيُعامل عاماً (4.49.45).
+_PLACEHOLDER_TITLE_RE = re.compile(
+    r"(?<!\w)(?:facebook\s+reels?|مقطع\s+فيديو)(?!\w)", re.IGNORECASE)
+
+
 def is_generic_title(title):
     """يكشف العناوين العامة التي يرجعها فيسبوك (og:title=Video مثلاً)؛
     هذه العناوين غير صالحة للنشر ولا يمكن الاعتماد عليها في مطابقة التكرار.
     العنوان الرقمي وحده («123456789012345»، «2026»، «١٢٣٤٥») عام أيضاً:
-    بلا حرف واحد خارج الوسوم ليس عنواناً حقيقياً (4.49.44)."""
+    بلا حرف واحد خارج الوسوم ليس عنواناً حقيقياً (4.49.44). والعنوان
+    الحامل لعبارة البديل العام («Facebook Reel»/«مقطع فيديو») ولو
+    مركّباً مع قالب بادئة/لاحقة عام كذلك (4.49.45)."""
     text = normalize_youtube_title(title)
     if not text or not _has_title_letters(text):
+        return True
+    if _PLACEHOLDER_TITLE_RE.search(text):
         return True
     return text.casefold().strip(" -|،.·#") in GENERIC_TITLE_VALUES
 
