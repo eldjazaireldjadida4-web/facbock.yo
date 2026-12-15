@@ -214,7 +214,11 @@ def prepare_public_title(title, source_names=(), remove_hashtags=False,
         if result != "Facebook Reel":
             from ai_client import strip_source_mentions
             result = strip_source_mentions(result, source_names)
-    if omit_source_page_name and (result == "Facebook Reel" or not result):
+    if omit_source_page_name and (
+            result == "Facebook Reel" or not result
+            or not _has_title_letters(result)):
+        # النتيجة الرقمية وحدها (معرّف/عدّاد/تاريخ) ليست عنواناً
+        # حقيقياً (4.49.44)؛ البديل العام يُحجز للمراجعة كالفارغ.
         return "مقطع فيديو"
     return result
 
@@ -246,7 +250,10 @@ def optimize_title(raw_title, page_name="", duration=0, prefix="", suffix="",
         deduped = [w for i, w in enumerate(words) if i == 0 or w != words[i - 1]]
         title = ' '.join(deduped)
         title = re.sub(r'\s+', ' ', title).strip(' -|،,.')
-        if not title:
+        # عنوان رقمي وحده ليس عنواناً (4.49.44): بلا هذا الفحص كان
+        # يُرفع كما هو، أو مع «#Shorts» ملحقة فيبدو ذا حروف ويمر من
+        # بوابة العناوين العامة. يعامل كالفارغ: بديل عام يُحجز للمراجعة.
+        if not title or not _has_title_letters(title):
             title = "Facebook Reel"
 
     if auto_shorts and duration and 0 < duration <= 60 \
@@ -339,10 +346,17 @@ def normalize_youtube_title(title):
     return _truncate_smart(cleaned, YOUTUBE_TITLE_MAX) if cleaned else ""
 
 
+def _has_title_letters(text):
+    """عنوان حقيقي يحتاج حرفاً واحداً على الأقل خارج الوسوم؛ الأرقام
+    وحدها (معرّف مقطع أو عدّاد مشاهدات أو تاريخ، لاتينية أو عربية
+    مشرقية ٠١٢٣) والترقيم والوسوم وحدها ليست عنواناً (4.49.44)."""
+    return any(char.isalpha() for char in _remove_hashtags(str(text or "")))
+
+
 def normalize_generated_title(title):
-    """يرفض نواتج AI التي لا تحتوي إلا على وسوم أو علامات ترقيم."""
+    """يرفض نواتج AI التي لا تحتوي إلا على أرقام أو وسوم أو علامات ترقيم."""
     cleaned = normalize_youtube_title(title)
-    if not cleaned or not any(char.isalnum() for char in _remove_hashtags(cleaned)):
+    if not cleaned or not _has_title_letters(cleaned):
         return ""
     return cleaned
 
@@ -380,9 +394,11 @@ GENERIC_TITLE_VALUES = frozenset({
 
 def is_generic_title(title):
     """يكشف العناوين العامة التي يرجعها فيسبوك (og:title=Video مثلاً)؛
-    هذه العناوين غير صالحة للنشر ولا يمكن الاعتماد عليها في مطابقة التكرار."""
+    هذه العناوين غير صالحة للنشر ولا يمكن الاعتماد عليها في مطابقة التكرار.
+    العنوان الرقمي وحده («123456789012345»، «2026»، «١٢٣٤٥») عام أيضاً:
+    بلا حرف واحد خارج الوسوم ليس عنواناً حقيقياً (4.49.44)."""
     text = normalize_youtube_title(title)
-    if not text or not any(char.isalnum() for char in text):
+    if not text or not _has_title_letters(text):
         return True
     return text.casefold().strip(" -|،.·#") in GENERIC_TITLE_VALUES
 

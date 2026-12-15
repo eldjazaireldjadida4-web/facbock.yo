@@ -153,3 +153,47 @@ def test_gateway_og_titles_are_rejected_as_generic():
                  "Content not found", "title preview", "Reel tile preview",
                  "Tile Preview", "video tile preview"):
         assert texttools.is_generic_title(junk), junk
+
+
+# ─────────────────────────── 4.49.44: العنوان الرقمي وحده ليس عنواناً ───────────────────────────
+def test_digit_only_titles_are_generic():
+    # معرّف مقطع أو عدّاد مشاهدات أو تاريخ كان يمر كعنوان حقيقي
+    # ويُرفع إلى يوتيوب أرقاماً؛ بلا حرف واحد خارج الوسوم ليس عنواناً.
+    for value in ("123456789012345", "2026", "12:30", "2026/12/15",
+                  "١٢٣٤٥٦٧٨٩٠١٢٣", "١٢:٣٠", "12345 #Shorts", "#هدف",
+                  "#Shorts"):
+        assert texttools.is_generic_title(value) is True, value
+
+
+def test_titles_with_letters_and_numbers_stay_valid():
+    for value in ("هدف في الدقيقة 90", "ملخص 2026", "النتيجة 2-1 للفريق",
+                  "هدف رائع #رياضة", "C#9 درس برمجة"):
+        assert texttools.is_generic_title(value) is False, value
+
+
+def test_normalize_generated_title_rejects_digit_only_ai_titles():
+    for value in ("123456789012345", "2026", "١٢٣٤٥", "12345 #Shorts"):
+        assert texttools.normalize_generated_title(value) == "", value
+    assert texttools.normalize_generated_title("هدف في الدقيقة 90") == \
+        "هدف في الدقيقة 90"
+
+
+def test_pick_caption_line_skips_digit_only_lines():
+    # سطر معرّف طويل كان يُختار تسميةً لأنه الأطول؛ الآن يُتخطى.
+    assert texttools.pick_caption_line(
+        "123456789012345678\n987654321098765432") == ""
+    assert texttools.pick_caption_line(
+        "123456789012345678901234567890\nهدف رائع في الدقيقة الأخيرة"
+    ) == "هدف رائع في الدقيقة الأخيرة"
+
+
+def test_rule_based_title_paths_reject_digit_only_titles():
+    # التحسين القاعدي كان يلحق «#Shorts» بالأرقام فتبدو ذات حروف
+    # وتمر من بوابة العناوين العامة؛ الآن بديل عام يُحجز للمراجعة.
+    optimized = texttools.optimize_title("123456789012345", duration=30)
+    assert texttools.is_generic_title(
+        texttools.prepare_public_title(optimized)) is True
+    assert texttools.prepare_public_title("123456789012345") == "مقطع فيديو"
+    assert texttools.optimize_title("هدف في الدقيقة 90", duration=30) == \
+        "هدف في الدقيقة 90 #Shorts"
+    assert texttools.prepare_public_title("ملخص 2026") == "ملخص 2026"

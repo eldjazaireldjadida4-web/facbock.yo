@@ -238,10 +238,10 @@ def test_dead_config_store_helper_removed():
 
 # ── اتساق الإصدار الحالي ─────────────────────────────────────────────────
 
-def test_version_44943_consistent_everywhere():
-    assert version.APP_VERSION == "4.49.43"
-    assert app.__version__ == "4.49.43"
+def test_version_44944_consistent_everywhere():
+    assert version.APP_VERSION == "4.49.44"
+    assert app.__version__ == "4.49.44"
     header = (ROOT / "fb_youtube_uploader_v49_pro.py").read_text(encoding="utf-8")
-    assert "v4.49.43" in header.splitlines()[2]
-    assert "**4.49.43**" in (ROOT / "README.md").read_text(encoding="utf-8")
-    assert "**4.49.43**" in (ROOT / "AGENTS.md").read_text(encoding="utf-8")
+    assert "v4.49.44" in header.splitlines()[2]
+    assert "**4.49.44**" in (ROOT / "README.md").read_text(encoding="utf-8")
+    assert "**4.49.44**" in (ROOT / "AGENTS.md").read_text(encoding="utf-8")

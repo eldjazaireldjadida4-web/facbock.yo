@@ -621,3 +621,26 @@ def test_double_glued_meta_keeps_legitimate_words() -> None:
     assert ai_client.strip_source_mentions("للميتافيزيقا شرح مبسط") == \
         "للميتافيزيقا شرح مبسط"
     assert ai_client.strip_source_mentions("سميتا هدف رائع") == "سميتا هدف رائع"
+
+
+# ─────────────────────────── 4.49.44: «ميتا» الملتصقة بسلسلة ثلاثية ───────────────────────────
+def test_triple_glued_meta_is_stripped() -> None:
+    # تدقيق 4.49.43: السلسلة الثلاثية («وللميتا» = و + ل + ال بسقوط
+    # الألف) كانت تفلت لأن النمط قبل حرفين ملتصقين كحد أقصى.
+    assert ai_client.strip_source_mentions("وللميتا تنشر الخبر") == "تنشر الخبر"
+    assert ai_client.strip_source_mentions("فللميتا للمزيد") == "للمزيد"
+    assert ai_client.strip_source_mentions("تابعوا وللميتا للمزيد") == \
+        "تابعوا للمزيد"
+
+
+def test_triple_glued_meta_keeps_legitimate_words() -> None:
+    # الحدّ الأخير يحمي الكلمات الأطول حتى مع سلسلة ثلاثية قبلها،
+    # و«الميتا» وحدها تبقى محمية كما في 4.49.43.
+    assert ai_client.strip_source_mentions("وللميتافيزيقا شرح") == \
+        "وللميتافيزيقا شرح"
+    assert ai_client.strip_source_mentions("فللميتافيزيقا شرح") == \
+        "فللميتافيزيقا شرح"
+    assert ai_client.strip_source_mentions("وللميتابوليزم شرح") == \
+        "وللميتابوليزم شرح"
+    assert ai_client.strip_source_mentions("حديث عن الميتا في الفلسفة") == \
+        "حديث عن الميتا في الفلسفة"
