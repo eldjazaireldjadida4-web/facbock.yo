@@ -1,4 +1,4 @@
-"""bridge.py — واجهة محلية آمنة للتقارير والتحكم المحدود (4.49.46).
+"""bridge.py — واجهة محلية آمنة للتقارير والتحكم المحدود (4.49.47).
 
 خادم JSON صغير بالمكتبة القياسية فقط، يستمع على 127.0.0.1 حصراً افتراضياً
 ليقف خلف ``tailscale serve`` الذي يقدّمه عبر HTTPS على اسم MagicDNS.
@@ -7,21 +7,31 @@
 استيراد الاختبارات.
 
 حدود الأمان (مقصودة ولا تُوسَّع دون قرار صريح):
-- لا بدء بلا رمز قوي (24 محرفاً فأكثر)؛ الرمز يُفحص في كل طلب بمقارنة
-  ثابتة الزمن، ولا يُسجَّل في السجلات أبداً.
+- لا بدء بلا رمز قوي (24 محرفاً فأكثر، ASCII قابل للطباعة بلا مسافات)؛
+  الرمز يُفحص في كل طلب بمقارنة ثابتة الزمن على بايتات UTF-8، ولا
+  يُسجَّل في السجلات أبداً.
 - لا نقطة رفع حي، ولا كتابة إعدادات، ولا تحكم ببوابة الحقوق، ولا قراءة
   أو كتابة ملفات، ولا تنفيذ أوامر. الإجراء الوحيد المؤثر هو دورة محاكاة
   (dry-run) قسرية من جهة الخادم وفحص جاهزية للقراءة.
 - التقارير تُنقّح من الأسرار قبل الحفظ والتقديم، وعددها وحجمها محدودان.
-- محاولات رمز خاطئة متكررة تُقفل الواجهة مؤقتاً.
+- محاولات رمز خاطئة متكررة تُخنق مؤقتاً (429 للمحاولات الخاطئة فقط)؛
+  طلب بالرمز الصحيح لا يُقفل أبداً بسبب محاولات غيره (تدقيق 4.49.46، M1).
+- لكل اتصال مهلة زمنية وعدد الخيوط محدود، فالاتصالات البطيئة قبل
+  المصادقة لا تستنزف الخادم (M2). جسم HTTP شاذ (طول مفرط/سالب/غير رقمي
+  أو ترميز مجزأ) يُرفض ويُغلق الاتصال فلا تُفسَّر بقاياه طلباً تالياً (M3).
+- بين كل دورتي محاكاة عبر الجسر فترة تهدئة؛ المحاكاة ليست بلا آثار
+  (تنزيل وتجهيز وحصص وقوائم) وإن لم ترفع شيئاً (M4).
 """
 from __future__ import annotations
 
 import hmac
 import json
 import logging
+import math
 import os
+import re
 import secrets
+import socket
 import tempfile
 import threading
 import time
@@ -38,9 +48,16 @@ MIN_TOKEN_LENGTH = 24
 MAX_REPORTS = 20
 MAX_REPORT_VIDEOS = 100
 MAX_BODY_BYTES = 16 * 1024
+# فترة تهدئة بين دورتي محاكاة عبر الجسر: المحاكاة تنزّل وتجهّز وتستهلك
+# حصص Gemini وتعدّل قوائم الانتظار والمشاهدة وإن لم ترفع شيئاً (M4).
+DRY_RUN_COOLDOWN_SECONDS = 600
+# مهلة لكل اتصال: طلب جزئي متعثر (slow-loris) يُقطع بعدها (M2).
+CONNECTION_TIMEOUT_SECONDS = 10.0
+_MAX_CONNECTIONS = 32
 _AUTH_FAILURE_LIMIT = 5
 _AUTH_LOCKOUT_SECONDS = 60.0
 _MAX_TEXT = 500
+_CONTENT_LENGTH_RE = re.compile(r"^[0-9]+$")
 
 _ROUTES = {
     "/status": {"GET"},
@@ -56,6 +73,16 @@ def generate_token() -> str:
     return secrets.token_urlsafe(32)
 
 
+def token_charset_ok(token: object) -> bool:
+    """الرمز صالح فقط إن كان ASCII قابلاً للطباعة بلا مسافات أو تحكم.
+
+    رمز عربي مكتوب يدوياً كان يعطّل الجسر (مقارنة نصية غير ASCII ترفع
+    TypeError في hmac)؛ الآن يُرفض عند الحفظ برسالة واضحة بدل خادم مكسور.
+    """
+    text = str(token or "")
+    return bool(text) and all(0x21 <= ord(char) <= 0x7E for char in text)
+
+
 def bridge_config_errors(enabled: bool, port: object, token: object) -> list[str]:
     """أخطاء إعداد الجسر بصيغة عربية واضحة؛ فارغة يعني صالحاً للبدء."""
     errors: list[str] = []
@@ -66,10 +93,16 @@ def bridge_config_errors(enabled: bool, port: object, token: object) -> list[str
         port_value = -1
     if port_value != -1 and not 1024 <= port_value <= 65535:
         errors.append("BRIDGE.PORT خارج النطاق المسموح (1024–65535).")
-    if enabled and len(str(token or "").strip()) < MIN_TOKEN_LENGTH:
+    token_text = str(token or "").strip()
+    if enabled and len(token_text) < MIN_TOKEN_LENGTH:
         errors.append(
             f"BRIDGE.TOKEN قصير أو فارغ؛ ولّد رمزاً من الواجهة "
             f"({MIN_TOKEN_LENGTH} محرفاً فأكثر) قبل تفعيل الجسر."
+        )
+    elif enabled and not token_charset_ok(token_text):
+        errors.append(
+            "BRIDGE.TOKEN يجب أن يكون بأحرف لاتينية وأرقام ورموز ASCII "
+            "فقط وبلا مسافات؛ ولّد رمزاً من الواجهة بدل كتابته يدوياً."
         )
     return errors
 
@@ -188,16 +221,24 @@ class BridgeServer:
     def __init__(self, *, token: str, port: int = DEFAULT_PORT,
                  status_provider, preflight_runner, dry_run_runner,
                  reports_path: str | os.PathLike[str],
-                 host: str = "127.0.0.1", log_cb=None):
+                 host: str = "127.0.0.1", log_cb=None,
+                 dry_run_cooldown_seconds: float = DRY_RUN_COOLDOWN_SECONDS,
+                 connection_timeout: float = CONNECTION_TIMEOUT_SECONDS):
         token = str(token or "").strip()
         if len(token) < MIN_TOKEN_LENGTH:
             raise ValueError(
                 f"رمز الجسر قصير أو فارغ؛ يلزم {MIN_TOKEN_LENGTH} محرفاً فأكثر."
             )
+        if not token_charset_ok(token):
+            raise ValueError(
+                "رمز الجسر يجب أن يكون بأحرف لاتينية وأرقام ورموز ASCII "
+                "فقط وبلا مسافات؛ ولّد رمزاً من الواجهة."
+            )
         port = int(port)
         if not 0 <= port <= 65535:
             raise ValueError("منفذ الجسر خارج النطاق (0–65535).")
         self._token = token
+        self._token_bytes = token.encode("utf-8")
         self._host = host
         self._requested_port = port
         self._status_provider = status_provider
@@ -205,12 +246,16 @@ class BridgeServer:
         self._dry_run_runner = dry_run_runner
         self._reports_path = reports_path
         self._log_cb = log_cb
+        self._dry_run_cooldown = max(0.0, float(dry_run_cooldown_seconds))
+        self._connection_timeout = max(0.1, float(connection_timeout))
         self._httpd: ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
         self._started_at: float | None = None
         self._auth_lock = threading.Lock()
         self._auth_failures = 0
         self._locked_until = 0.0
+        self._dry_run_lock = threading.Lock()
+        self._last_dry_run_at: float | None = None
 
     @property
     def running(self) -> bool:
@@ -235,8 +280,7 @@ class BridgeServer:
         if self.running:
             return self
         handler = _make_handler(self)
-        httpd = ThreadingHTTPServer((self._host, self._requested_port), handler)
-        httpd.daemon_threads = True
+        httpd = _BridgeHTTPServer((self._host, self._requested_port), handler)
         self._httpd = httpd
         self._started_at = time.monotonic()
         self._thread = threading.Thread(
@@ -273,21 +317,38 @@ class BridgeServer:
                 pass
 
     def _check_auth(self, presented: str) -> int:
-        """0 = مقبول، 401 = رمز خاطئ، 429 = قفل مؤقت بعد محاولات فاشلة."""
+        """0 = مقبول، 401 = رمز خاطئ، 429 = خنق محاولات خاطئة متكررة.
+
+        صحة الرمز تُفحص أولاً (M1): طلب بالرمز الصحيح ينجح دائماً ولا
+        يقفله فشل غيره — كل طلبات tailscale serve تبدو من 127.0.0.1 فلا
+        هوية مصدر يعتمد عليها. الخنق يطال المحاولات الخاطئة وحدها:
+        بعد حدّ الفشل تعود 429 طوال نافذة القفل، والتخمين يبقى مخنوقاً.
+        المقارنة على بايتات UTF-8 فلا يرفع رمز مقدَّم غير لاتيني خطأً.
+        """
+        presented_bytes = str(presented or "").encode("utf-8", "surrogateescape")
+        if presented_bytes and hmac.compare_digest(presented_bytes, self._token_bytes):
+            with self._auth_lock:
+                self._auth_failures = 0
+                self._locked_until = 0.0
+            return 0
         now = time.monotonic()
         with self._auth_lock:
             if now < self._locked_until:
                 return 429
-            if presented and hmac.compare_digest(presented, self._token):
-                self._auth_failures = 0
-                return 0
             self._auth_failures += 1
             if self._auth_failures >= _AUTH_FAILURE_LIMIT:
                 self._locked_until = now + _AUTH_LOCKOUT_SECONDS
                 self._auth_failures = 0
-                self._log("جسر التقارير: قفل مؤقت بعد محاولات رمز فاشلة متكررة.")
+                self._log("جسر التقارير: خنق مؤقت لمحاولات الرمز الخاطئة المتكررة.")
                 return 429
             return 401
+
+    def _dry_run_retry_after(self) -> int:
+        """ثواني الانتظار المتبقية قبل محاكاة جسر جديدة؛ 0 يعني مسموحة."""
+        if self._last_dry_run_at is None or self._dry_run_cooldown <= 0:
+            return 0
+        remaining = self._dry_run_cooldown - (time.monotonic() - self._last_dry_run_at)
+        return max(0, math.ceil(remaining))
 
     def handle(self, method: str, raw_path: str, headers, body: bytes) -> tuple[int, dict]:
         """يوجّه طلباً واحداً ويعيد (رمز الحالة، حمولة JSON). قابل للاختبار مباشرة."""
@@ -316,6 +377,8 @@ class BridgeServer:
                     "running": True,
                     "uptime_seconds": self.uptime_seconds(),
                     "port": self.port,
+                    "dry_run_cooldown_seconds": int(self._dry_run_cooldown),
+                    "dry_run_retry_after_seconds": self._dry_run_retry_after(),
                 }
                 return 200, payload
             if path == "/reports/latest":
@@ -336,13 +399,58 @@ class BridgeServer:
                 return 200, dict(self._preflight_runner() or {})
             if path == "/actions/dry-run":
                 # جسم الطلب يُتجاهل قصداً: لا يستطيع تعطيل المحاكاة أو
-                # تغيير بوابة الحقوق أو أي إعداد.
-                status, payload = self._dry_run_runner()
-                return int(status), dict(payload or {})
+                # تغيير بوابة الحقوق أو أي إعداد. فترة التهدئة (M4) لأن
+                # المحاكاة ليست بلا آثار: تنزيل وتجهيز وحصص وقوائم.
+                # عقد المشغّل أنه غير حاجب (يعيد الحالة فوراً ويعمل في
+                # خيطه)، لذا فحص التهدئة والنداء والتسجيل ذرّية تحت القفل.
+                with self._dry_run_lock:
+                    retry_after = self._dry_run_retry_after()
+                    if retry_after > 0:
+                        return 429, {
+                            "error": "dry_run_cooldown",
+                            "retry_after_seconds": retry_after,
+                        }
+                    status, payload = self._dry_run_runner()
+                    if int(status) == 202:
+                        self._last_dry_run_at = time.monotonic()
+                    return int(status), dict(payload or {})
         except Exception:
             logging.exception("خطأ داخلي في جسر التقارير (%s %s)", method, path)
             return 500, {"error": "internal"}
         return 404, {"error": "not_found"}
+
+
+class _BridgeHTTPServer(ThreadingHTTPServer):
+    """خادم بخيوط محدودة العدد: اتصالات زائدة تُغلق فوراً بدل خيوط بلا حد (M2)."""
+
+    daemon_threads = True
+    block_on_close = False
+
+    def __init__(self, *args, max_connections: int = _MAX_CONNECTIONS, **kwargs):
+        self._slots = threading.BoundedSemaphore(max_connections)
+        super().__init__(*args, **kwargs)
+
+    def process_request(self, request, client_address):
+        if not self._slots.acquire(blocking=False):
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except Exception:
+            self._slots.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._slots.release()
+
+    def handle_error(self, request, client_address):
+        # مهلة اتصال بطيء أو قطع مفاجئ من العميل حدث عادي هنا؛ لا
+        # نطبع تتبعاً ولا نكشف تفاصيل، فقط سطر سجل هادئ.
+        logging.info("جسر التقارير: أُغلق اتصال من %s (مهلة أو قطع).",
+                     client_address[0] if client_address else "?")
 
 
 def _make_handler(server: BridgeServer):
@@ -350,37 +458,84 @@ def _make_handler(server: BridgeServer):
         server_version = ""
         sys_version = ""
         protocol_version = "HTTP/1.1"
+        # مهلة المقبس: طلب جزئي متعثر قبل المصادقة يُقطع بدل احتجاز
+        # خيط إلى الأبد (M2). تنطبق أيضاً على خمول keep-alive.
+        timeout = server._connection_timeout
 
         def log_message(self, format, *args):  # noqa: A002 - توقيع المكتبة
             pass  # التسجيل يتم عبر _respond بلا رمز ولا استعلام
 
-        def _respond(self, method: str) -> None:
-            body = b""
-            try:
-                length = int(self.headers.get("Content-Length") or 0)
-            except (TypeError, ValueError):
-                length = 0
+        def _dispatch(self, method: str) -> tuple[int, dict, bool]:
+            """يقرأ الجسم بصرامة ويوجّه؛ الثالث True يعني أغلق الاتصال.
+
+            أي جسم شاذ (M3) — ترميز مجزأ، طول مفقود الصيغة/سالب/مكرر
+            متعارض/مفرط، أو جسم ناقص — يُرفض ويُغلق الاتصال فلا تُفسَّر
+            بايتات متبقية طلباً تالياً على الاتصال نفسه.
+            """
+            if self.headers.get("Transfer-Encoding") is not None:
+                return 400, {"error": "unsupported_transfer_encoding"}, True
+            raw_lengths = self.headers.get_all("Content-Length") or []
+            if len({value.strip() for value in raw_lengths}) > 1:
+                return 400, {"error": "invalid_content_length"}, True
+            raw_length = raw_lengths[0].strip() if raw_lengths else "0"
+            if not _CONTENT_LENGTH_RE.match(raw_length):
+                return 400, {"error": "invalid_content_length"}, True
+            length = int(raw_length)
             if length > MAX_BODY_BYTES:
-                status, payload = 413, {"error": "body_too_large"}
-            else:
-                if length > 0:
-                    try:
-                        body = self.rfile.read(length)
-                    except OSError:
-                        body = b""
-                status, payload = server.handle(method, self.path, self.headers, body)
+                return 413, {"error": "body_too_large"}, True
+            body = b""
+            if length > 0:
+                try:
+                    body = self.rfile.read(length)
+                except OSError:
+                    body = b""
+                if len(body) < length:
+                    return 400, {"error": "incomplete_body"}, True
+            status, payload = server.handle(method, self.path, self.headers, body)
+            return status, payload, False
+
+        def _respond(self, method: str) -> None:
+            status, payload, close = self._dispatch(method)
             data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
             try:
                 self.send_response(status)
                 self.send_header("Content-Type", "application/json; charset=utf-8")
                 self.send_header("Content-Length", str(len(data)))
                 self.send_header("Cache-Control", "no-store")
+                if close:
+                    self.send_header("Connection", "close")
                 self.end_headers()
                 self.wfile.write(data)
             except (BrokenPipeError, ConnectionResetError, OSError):
-                pass
+                close = True
+            if close:
+                self.close_connection = True
+                self._drain_before_close()
             clean_path = urlsplit(self.path or "/").path
             server._log(f"جسر التقارير: {method} {clean_path} ← {status}")
+
+        def _drain_before_close(self) -> None:
+            """يغلق جهة الكتابة ويصرّف بقايا الإدخال بحدّ صارم قبل الإغلاق.
+
+            إغلاق مقبس فيه بايتات غير مقروءة يرسل RST قد يدمّر رد الخطأ
+            قبل أن يقرأه وكيل Tailscale؛ التصريف المحدود (ثانية و256KB
+            كحد أقصى) يجعل الإغلاق نظيفاً دون احتجاز الخيط.
+            """
+            try:
+                self.connection.shutdown(socket.SHUT_WR)
+            except OSError:
+                return
+            deadline = time.monotonic() + 1.0
+            drained = 0
+            try:
+                self.connection.settimeout(0.25)
+                while drained <= 256 * 1024 and time.monotonic() < deadline:
+                    chunk = self.connection.recv(4096)
+                    if not chunk:
+                        break
+                    drained += len(chunk)
+            except OSError:
+                pass
 
         def do_GET(self):
             self._respond("GET")

@@ -215,13 +215,20 @@ def validate_configuration(cfg: configparser.ConfigParser) -> list[str]:
         "rights_operator_evidence": _get(cfg, "STUDIO", "RIGHTS_OPERATOR_EVIDENCE"),
     }))
     # جسر التقارير: مفعّلاً بلا رمز قوي يعني واجهة تحكم مكشوفة؛ ارفض الحفظ.
+    # ورمز غير لاتيني مكتوب يدوياً كان يعطّل الجسر؛ ارفضه برسالة واضحة.
     if _boolean(cfg, "BRIDGE", "ENABLED", False):
-        from bridge import MIN_TOKEN_LENGTH
+        from bridge import MIN_TOKEN_LENGTH, token_charset_ok
 
-        if len(_get(cfg, "BRIDGE", "TOKEN")) < MIN_TOKEN_LENGTH:
+        bridge_token = _get(cfg, "BRIDGE", "TOKEN")
+        if len(bridge_token) < MIN_TOKEN_LENGTH:
             errors.append(
                 f"BRIDGE.TOKEN قصير أو فارغ؛ ولّد رمزاً من الواجهة "
                 f"({MIN_TOKEN_LENGTH} محرفاً فأكثر) قبل تفعيل الجسر."
+            )
+        elif not token_charset_ok(bridge_token):
+            errors.append(
+                "BRIDGE.TOKEN يجب أن يكون بأحرف لاتينية وأرقام ورموز "
+                "ASCII فقط وبلا مسافات؛ ولّد رمزاً من الواجهة بدل كتابته يدوياً."
             )
     return list(dict.fromkeys(errors))
 
