@@ -353,11 +353,22 @@ def normalize_youtube_title(title):
     return _truncate_smart(cleaned, YOUTUBE_TITLE_MAX) if cleaned else ""
 
 
+# عدّاد مشاهدات/تفاعل وحده («480K»، «5.5K»، «480 ألف»، «1.2 مليون»):
+# حرف الوحدة K/M/B أو كلمة المقدار العربية ليست حرف عنوان، فكان العدّاد
+# يمر من بوابة 4.49.44 ويُرفع حرفياً (أول تقرير حي من الجسر، 4.49.48).
+_COUNTER_TOKEN_RE = re.compile(
+    r"(?<!\w)[0-9٠-٩۰-۹]+(?:[.,٫][0-9٠-٩۰-۹]+)?\s*"
+    r"(?:[kKmMbB]|ألف|آلاف|مليون|ملايين|مليار|مليارات)(?!\w)")
+
+
 def _has_title_letters(text):
     """عنوان حقيقي يحتاج حرفاً واحداً على الأقل خارج الوسوم؛ الأرقام
     وحدها (معرّف مقطع أو عدّاد مشاهدات أو تاريخ، لاتينية أو عربية
-    مشرقية ٠١٢٣) والترقيم والوسوم وحدها ليست عنواناً (4.49.44)."""
-    return any(char.isalpha() for char in _remove_hashtags(str(text or "")))
+    مشرقية ٠١٢٣) والترقيم والوسوم وحدها ليست عنواناً (4.49.44).
+    والعدّاد وحده («480K»، «61K #Shorts»، «480 ألف») كذلك: حرف وحدته
+    لا يُحسب حرف عنوان (4.49.48)، أما «480K هدف رائع» فيبقى صالحاً."""
+    cleaned = _COUNTER_TOKEN_RE.sub(" ", _remove_hashtags(str(text or "")))
+    return any(char.isalpha() for char in cleaned)
 
 
 def normalize_generated_title(title):
@@ -391,6 +402,9 @@ GENERIC_TITLE_VALUES = frozenset({
     "watch video", "watch reel", "watch live", "live", "fb video",    "reel tile preview", "tile preview", "video tile preview",
     "facebook watch", "shared video", "video post", "fullscreen",
     "see more", "reel video", "live video replay", "video replay",
+    # «Open Attachment» نص رابط واجهة رُفع حرفياً في أول تقرير حي (4.49.48)
+    "open attachment", "open attachments", "view attachment",
+    "attachment", "attachments",
     # صفحات Facebook العامة قد تعيد عناوين بوابة بدل عنوان المقطع
     "discover popular videos facebook", "discover popular videos",
     "log into facebook", "log in to facebook", "log in or sign up",

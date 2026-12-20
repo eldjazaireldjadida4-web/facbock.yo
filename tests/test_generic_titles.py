@@ -228,3 +228,34 @@ def test_template_still_composes_legitimate_titles():
                                     suffix="جديد") == "هدف رائع جديد"
     assert texttools.is_generic_title("ملخص هدف رائع #Shorts") is False
     assert texttools.is_generic_title("هدف في الدقيقة 90") is False
+
+
+# ─────────────── 4.49.48: عدّاد المشاهدات وحده ليس عنواناً ───────────────
+def test_counter_only_titles_are_generic():
+    # أول تقرير حي من الجسر (2026-12-19): «480K» و«215K» و«61K #Shorts»
+    # رُفعت حرفياً لأن حرف الوحدة K عُدّ حرف عنوان في بوابة 4.49.44.
+    for value in ("480K", "215K", "3K", "5.5K", "61K #Shorts", "1.2M",
+                  "3B", "480 ألف", "1.2 مليون", "٤٨٠ ألف", "480K 215K"):
+        assert texttools.is_generic_title(value) is True, value
+
+
+def test_counter_with_real_title_stays_valid():
+    for value in ("480K هدف رائع", "4K فيديو طبيعة", "هدف في الدقيقة 90",
+                  "ملخص 2026", "وصل الفيديو إلى مليون مشاهدة"):
+        assert texttools.is_generic_title(value) is False, value
+
+
+def test_open_attachment_ui_text_is_generic():
+    # نص رابط واجهة فيسبوك رُفع حرفياً في الدورة نفسها.
+    for value in ("Open Attachment", "open attachment", "Open Attachments",
+                  "View Attachment", "Attachment"):
+        assert texttools.is_generic_title(value) is True, value
+
+
+def test_counter_titles_take_placeholder_path_everywhere():
+    # كل المسارات تعامله كالفارغ: بديل عام يُحجز للمراجعة بدل الرفع.
+    assert texttools.optimize_title("480K", duration=30) == "Facebook Reel"
+    assert texttools.optimize_title("61K #Shorts", duration=30) == "Facebook Reel"
+    assert texttools.prepare_public_title("480K") == "مقطع فيديو"
+    assert texttools.normalize_generated_title("480K") == ""
+    assert texttools.pick_caption_line("480K\n215K") == ""
