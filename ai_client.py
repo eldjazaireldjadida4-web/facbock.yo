@@ -6,9 +6,11 @@
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import re
+import threading
 import unicodedata
 import urllib.error
 import urllib.request
@@ -24,6 +26,37 @@ AI_STYLES = {
     "إخباري رسمي": "اكتب بأسلوب إخباري رسمي موجز كما في النشرات، مع أهم المعلومات أولاً.",
     "رياضي حماسي": "اكتب بأسلوب رياضي حماسي مشوّق يليق بعشاق الرياضة.",
 }
+
+# مفاتيح ميتة (401/403) في هذه الجلسة: بصمات SHA-256 فقط، لا قيم مفاتيح
+# أبداً. الميت يُتخطى حتى إعادة تشغيل البرنامج؛ الاستنفاد اليومي (429)
+# يبقى بسلوكه القائم (exhausted_until حتى منتصف الليل).
+_DEAD_KEY_HASHES: set[str] = set()
+_DEAD_KEY_LOCK = threading.Lock()
+
+
+def _key_fingerprint(key):
+    return hashlib.sha256(str(key or "").encode("utf-8")).hexdigest()
+
+
+def mark_key_dead(key):
+    """يعلّم مفتاحاً كميت لهذه الجلسة؛ يُتخطى في كل نداء لاحق."""
+    if key:
+        with _DEAD_KEY_LOCK:
+            _DEAD_KEY_HASHES.add(_key_fingerprint(key))
+
+
+def key_is_dead(key):
+    if not key:
+        return False
+    with _DEAD_KEY_LOCK:
+        return _key_fingerprint(key) in _DEAD_KEY_HASHES
+
+
+def clear_dead_keys():
+    """لإعادة الفحص الصريحة من الواجهة وللاختبارات."""
+    with _DEAD_KEY_LOCK:
+        _DEAD_KEY_HASHES.clear()
+
 
 def load_ai_keys(keys_path, read_json):
     keys = read_json(keys_path, [])
@@ -55,7 +88,8 @@ def ai_available_key(keys):
         if not isinstance(entry, dict):
             continue
         key = entry.get("key")
-        if isinstance(key, str) and key.strip() and _iso_in_past(entry.get("exhausted_until", "")):
+        if isinstance(key, str) and key.strip() and not key_is_dead(key) \
+                and _iso_in_past(entry.get("exhausted_until", "")):
             return i, key
     return None, None
 
@@ -126,6 +160,7 @@ def gemini_generate(prompt, model, keys_path, read_json, write_json,
                 or (e.code == 400 and key_problem) \
                 or permission_problem
             if invalid:
+                mark_key_dead(key)
                 reason = "منع مشروع: فعّل Generative Language API أو راجع الفوترة" \
                     if permission_problem else f"مفتاح غير صالح (HTTP {e.code})"
                 ai_mark_exhausted(keys, idx, reason, keys_path, write_json, harden=harden)
@@ -183,6 +218,68 @@ def ai_ping_key(key, model, timeout=30):
         return False, f"HTTP {e.code}"
     except Exception as e:
         return False, f"{e}"
+
+
+def check_gemini_key(key, timeout=5, urlopen=None):
+    """فحص رخيص لمفتاح: قائمة النماذج بلا توليد ولا حصة.
+
+    يعيد حالة واحدة: valid / dead (401 أو 403) / exhausted (429) /
+    unknown (شبكة أو خطأ آخر — لا يُعاقَب المفتاح عليه). المفتاح في
+    الترويسة لا الرابط، ولا يظهر في أي قيمة معادة.
+    """
+    opener = urlopen or urllib.request.urlopen
+    req = urllib.request.Request(
+        "https://generativelanguage.googleapis.com/v1beta/models?pageSize=1",
+        headers={"x-goog-api-key": key},
+    )
+    try:
+        with opener(req, timeout=timeout) as resp:
+            resp.read(1024)
+        return "valid"
+    except urllib.error.HTTPError as e:
+        if e.code in (401, 403):
+            return "dead"
+        if e.code == 429:
+            return "exhausted"
+        return "unknown"
+    except Exception:
+        return "unknown"
+
+
+def gemini_keys_health(keys, timeout=5, log_cb=None, urlopen=None):
+    """يفحص كل مفتاح ويعلّم الميت للجلسة؛ يعيد ملخصاً بلا أي قيمة مفتاح.
+
+    المستنفد يومياً (exhausted_until مستقبلي) لا يُفحص شبكياً. السجل
+    بالفهرس فقط. النتيجة: {"total","valid","dead","exhausted","unknown",
+    "statuses": [حالة لكل مدخل صالح بالترتيب]}.
+    """
+    statuses = []
+    counts = {"valid": 0, "dead": 0, "exhausted": 0, "unknown": 0}
+    for i, entry in enumerate(keys or []):
+        if not isinstance(entry, dict):
+            continue
+        key = entry.get("key")
+        if not isinstance(key, str) or not key.strip():
+            continue
+        if key_is_dead(key):
+            status = "dead"
+        elif not _iso_in_past(entry.get("exhausted_until", "")):
+            status = "exhausted"
+        else:
+            status = check_gemini_key(key, timeout=timeout, urlopen=urlopen)
+            if status == "dead":
+                mark_key_dead(key)
+                if log_cb:
+                    log_cb(f"مفتاح Gemini #{i + 1} ميت (مرفوض) — سيُتخطى في هذه الجلسة؛ استبدله من تبويب الذكاء الاصطناعي")
+        counts[status] += 1
+        statuses.append(status)
+    summary = {"total": len(statuses), **counts, "statuses": statuses}
+    if log_cb and summary["total"]:
+        log_cb(
+            f"فحص مفاتيح Gemini: {counts['valid']} صالح، {counts['dead']} ميت، "
+            f"{counts['exhausted']} مستنفد، {counts['unknown']} غير مؤكد "
+            f"(من {summary['total']})")
+    return summary
 
 
 # ─────────────────────────── كتابة البيانات الوصفية ───────────────────────────

@@ -1,6 +1,6 @@
 """
 ╔══════════════════════════════════════════════════════════════╗
-║   FB → YouTube Uploader  v4.49.50 PRO — Reliable Core      ║
+║   FB → YouTube Uploader  v4.49.51 PRO — Reliable Core      ║
 ║   سجل رفع آمن • سحب أوضح • إعدادات اعتماديات موحّدة         ║
 ╚══════════════════════════════════════════════════════════════╝
 """
@@ -1073,6 +1073,27 @@ def disk_free_gb():
 def reel_id_from_url(url):
     return facebook_media_id(url) or str(url or "").strip()
 
+def _known_duration(item):
+    try:
+        duration = float(item.get("duration") or 0)
+    except (TypeError, ValueError):
+        return None
+    return duration if duration > 0 else None
+
+
+def sort_shorts_first(items):
+    """القصيرة أولاً عند معرفة المدة؛ المجهولة أخيراً، والترتيب ثابت.
+
+    إعادة ترتيب معالجة فقط: لا حذف ولا دمج، فبوابات الحقوق والمراجعة
+    ومنع التكرار تعمل على كل عنصر كما هي مهما كان موضعه.
+    """
+    return sorted(
+        items,
+        key=lambda it: (0, _known_duration(it)) if _known_duration(it) is not None
+        else (1, 0.0),
+    )
+
+
 def filter_new_reels(links, uploaded_ids, seen_ids, queued_ids):
     """يوحّد صيغ روابط فيسبوك ويستبعد العناصر التي رُفعت أو دخلت الطابور سابقاً."""
     fresh, seen_here = [], set()
@@ -1087,11 +1108,15 @@ def filter_new_reels(links, uploaded_ids, seen_ids, queued_ids):
         seen_here.add(reel_id)
         if reel_id in uploaded_ids or reel_id in seen_ids or reel_id in queued_ids:
             continue
-        fresh.append({
+        entry = {
             "url": canonical_url,
             "id": reel_id,
             "title_hint": str(raw.get("title_hint") or "").strip()[:300],
-        })
+        }
+        duration = _known_duration(raw)
+        if duration is not None:
+            entry["duration"] = duration
+        fresh.append(entry)
     return fresh
 
 def cookies_arg(settings):
@@ -1513,6 +1538,17 @@ def ai_mark_exhausted(keys, index, reason=""):
     ai_client.ai_mark_exhausted(keys, index, reason, AI_KEYS_FILE, _write_json,
                                 harden=_harden_secret_file)
 
+def gemini_keys_health_check(log_cb=None, timeout=5):
+    """فحص صحة مفاتيح Gemini: الميت يُعلَّم ويُتخطى للجلسة، بلا قيم مفاتيح."""
+    try:
+        return ai_client.gemini_keys_health(
+            load_ai_keys(), timeout=timeout, log_cb=log_cb)
+    except Exception:
+        logging.exception("تعذر فحص صحة مفاتيح Gemini")
+        return {"total": 0, "valid": 0, "dead": 0, "exhausted": 0,
+                "unknown": 0, "statuses": []}
+
+
 def gemini_generate(prompt, model, log_cb=None, max_tokens=700):
     """يولّد نصاً عبر Gemini مع تدوير المفاتيح تلقائياً عند نفاد الحصة.
 
@@ -1590,6 +1626,42 @@ _bridge_server = None
 _bridge_server_key = None
 _bridge_state_lock = threading.Lock()
 _bridge_dry_run_active = False
+# تقدم الدورة الجارية لعرضه في /status: مرحلة وفهرس وآخر سطر سجل منقّح.
+# قراءة فقط — لا نقطة تحكم جديدة، ولا أسرار (التنقيح عند الكتابة).
+_cycle_progress = None
+
+
+def _set_cycle_progress(phase=None, index=None, total=None, last_log=None,
+                        started=False):
+    global _cycle_progress
+    with _bridge_state_lock:
+        if started or _cycle_progress is None:
+            _cycle_progress = {
+                "phase": phase or "starting",
+                "index": index or 0,
+                "total": total or 0,
+                "last_log": "",
+                "started_at": bridge_module.utc_now_iso(),
+            }
+        if phase is not None:
+            _cycle_progress["phase"] = phase
+        if index is not None:
+            _cycle_progress["index"] = index
+        if total is not None:
+            _cycle_progress["total"] = total
+        if last_log is not None:
+            _cycle_progress["last_log"] = redact_sensitive_text(last_log)[:200]
+
+
+def _clear_cycle_progress():
+    global _cycle_progress
+    with _bridge_state_lock:
+        _cycle_progress = None
+
+
+def _cycle_progress_payload():
+    with _bridge_state_lock:
+        return dict(_cycle_progress) if _cycle_progress else None
 
 
 def bridge_settings_from_config(cfg=None):
@@ -1828,7 +1900,8 @@ def _bridge_status_payload(is_busy_cb=None):
             "dry_run": latest.get("dry_run", False),
             "counts": latest.get("counts", {}),
         }
-    busy = _bridge_dry_run_active
+    progress = _cycle_progress_payload()
+    busy = _bridge_dry_run_active or progress is not None
     if is_busy_cb is not None:
         try:
             busy = busy or bool(is_busy_cb())
@@ -1858,6 +1931,7 @@ def _bridge_status_payload(is_busy_cb=None):
             "cycles": totals.get("cycles", 0),
         },
         "last_cycle": last_cycle,
+        "progress": progress,
     }
 
 
@@ -4418,6 +4492,7 @@ class App:
         self._reload_ai_tree()
 
     def _ai_keys_reset(self):
+        ai_client.clear_dead_keys()
         keys = load_ai_keys()
         for k in keys:
             k["exhausted_until"] = ""
@@ -6782,6 +6857,7 @@ class App:
             "privacy": self.priv_var.get(),
             "dry_run": dry_run,
             "dry_run_limit": _config_int("SETTINGS", "DRY_RUN_LIMIT", DEFAULT_DRY_RUN_LIMIT),
+            "shorts_first": _config_bool("SETTINGS", "SHORTS_FIRST", True),
             "content_review_enabled": content_review_enabled,
             "cutter_root": cutter_root,
             "allow_public_automation": allow_public_automation,
@@ -6931,6 +7007,18 @@ class App:
         cycle_error_total = 0
         fatal_error = None
         run_lock = None
+        _orig_log = self._log
+        _had_own_log = "_log" in self.__dict__
+
+        def _progress_log(msg, replace_last=False):
+            if _cycle_progress_payload() is not None:
+                _set_cycle_progress(last_log=str(msg))
+            try:
+                return _orig_log(msg, replace_last=replace_last)
+            except TypeError:
+                return _orig_log(msg)
+
+        self._log = _progress_log
         try:
             run_lock = AutomationRunLock(os.path.join(APP_DIRECTORY, ".automation.lock")).acquire()
             if settings.get("cli_mode"):
@@ -6997,6 +7085,7 @@ class App:
                     if self._stop.is_set():
                         break
                     self._maybe_daily_summary(settings)
+                    _set_cycle_progress(phase="waiting", index=0, total=0)
                     self._countdown_wait(wait_min * 60, "الفحص القادم بعد")
                 self._log("توقفت المراقبة المستمرة.")
         except AutomationAlreadyRunning as error:
@@ -7012,6 +7101,11 @@ class App:
                 except Exception:
                     pass
         finally:
+            _clear_cycle_progress()
+            if _had_own_log:
+                self._log = _orig_log
+            else:
+                self.__dict__.pop("_log", None)
             if run_lock is not None:
                 try:
                     run_lock.release()
@@ -7055,6 +7149,7 @@ class App:
         """
         up_count, fail_count, dry_count = 0, 0, 0
         cycle_started = time.time()
+        _set_cycle_progress(phase="scraping", index=0, total=0, started=True)
         ctx["facebook_network_unavailable"] = False
         ctx["facebook_auth_required"] = False
         _maybe_compact_receipts()
@@ -7094,6 +7189,10 @@ class App:
         cycle_started = time.time()
         cookies = cookies_arg(settings)
         ctx["facebook_cookie_fingerprint"] = facebook_cookie_fingerprint(cookies)
+        if settings.get("ai_enabled"):
+            # فحص رخيص قبل أي تنزيل: مفتاح ميت (401/403) يُعلَّم ويُتخطى
+            # للجلسة بدل اكتشافه وسط الدورة بعد إهدار محاولات.
+            gemini_keys_health_check(log_cb=self._log)
         if settings.get("cookies_enabled"):
             if not cookies:
                 self._log("كوكيز Facebook مفعّلة لكن الملف المحدد غير موجود أو غير قابل للقراءة.")
@@ -7271,6 +7370,11 @@ class App:
         # سيجعل العامل يحاول تنزيلها كفيديو جديد. تُبقى للمطابقة اليدوية فقط.
         process_list = [dict(it, retry=True) for it in failed_q if not is_shorts_marker(it)] + fresh
         failed_q = held_duplicate_q
+        if settings.get("shorts_first", True):
+            ordered = sort_shorts_first(process_list)
+            if ordered != process_list:
+                self._log("ترتيب القصيرة أولاً: العناصر ذات المدة المعروفة الأقصر تُعالج قبل الطويلة والمجهولة.")
+            process_list = ordered
         if settings.get("dry_run"):
             dry_limit = dry_run_limit_from_settings(settings)
             if dry_limit and len(process_list) > dry_limit:
@@ -7324,7 +7428,9 @@ class App:
             self._safe_quit_driver(driver)
             return up_count, fail_count + 1
 
+        _set_cycle_progress(phase="processing", index=0, total=total)
         for index, item in enumerate(process_list, start=1):
+            _set_cycle_progress(phase="processing", index=index, total=total)
             if self._stop.is_set():
                 self._requeue_unprocessed(failed_q, process_list[index - 1:])
                 break
@@ -7394,6 +7500,8 @@ class App:
                 )
                 continue
             self.stats["total_downloaded"] = self.stats.get("total_downloaded", 0) + 1
+            if _known_duration(video_data) is not None:
+                item["duration"] = _known_duration(video_data)
 
             _ok_media, _media_info = validate_media(
                 video_data["file"], expected_duration=video_data.get("duration")
@@ -9024,6 +9132,7 @@ UI_KEYS = [
     ("SETTINGS", "MIN_DISK_GB", "2"),
     ("SETTINGS", "DRY_RUN", "false"),
     ("SETTINGS", "DRY_RUN_LIMIT", "10"),
+    ("SETTINGS", "SHORTS_FIRST", "true"),
     ("SETTINGS", "CHECK_FOR_UPDATES", "true"),
     ("WATCH", "INTERVAL_MINUTES", "10"),
     ("WATCH", "FAST_SCRAPE", "true"),
@@ -9253,6 +9362,7 @@ def build_cli_settings(cfg=None):
         ),
         "dry_run": gb("SETTINGS", "DRY_RUN", False),
         "dry_run_limit": gi("SETTINGS", "DRY_RUN_LIMIT", DEFAULT_DRY_RUN_LIMIT),
+        "shorts_first": gb("SETTINGS", "SHORTS_FIRST", True),
         "content_review_enabled": content_review_enabled,
         "content_review_config_error": content_review_config_error,
         "cutter_root": g("SAFETY", "CUTTER_ROOT", "").strip(),
@@ -9312,6 +9422,15 @@ def _collect_cli_preflight(settings):
         bool(settings.get("allow_public_automation")),
         dry_run=bool(settings.get("dry_run")),
     ))
+    if settings.get("ai_enabled"):
+        health = gemini_keys_health_check()
+        if health["total"]:
+            report = (f"{report}\n[معلومة] مفاتيح Gemini — "
+                      f"{health['valid']} صالح، {health['dead']} ميت، "
+                      f"{health['exhausted']} مستنفد، {health['unknown']} غير مؤكد "
+                      f"(من {health['total']})")
+        else:
+            report = f"{report}\n[تحذير] مفاتيح Gemini — لا توجد مفاتيح؛ ستُستخدم العناوين الاحتياطية"
     if errors:
         report = f"{report}\n\nإعدادات التشغيل الآلي:\n" + "\n".join(f"• {error}" for error in errors)
         code = 2
