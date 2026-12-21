@@ -36,6 +36,7 @@ __all__ = [
     "build_overlay_filter",
     "create_logo_badge",
     "ffmpeg_available",
+    "nvenc_available",
     "probe_video",
 ]
 
@@ -51,6 +52,47 @@ def ffmpeg_available():
         return result.returncode == 0
     except (OSError, subprocess.TimeoutExpired):
         return False
+
+# ذاكرة فحص NVENC لكل مسار ffmpeg: الفحص عملية خارجية فلا يتكرر كل فيديو.
+_NVENC_CACHE: dict[str, bool] = {}
+
+
+def nvenc_available(ffmpeg_bin=None):
+    """يعيد True إن أعلن ffmpeg عن مرمّز h264_nvenc (كرت NVIDIA).
+
+    الإعلان وحده لا يضمن نجاح الترميز (تعريف قديم/جلسة بلا GPU)، لذلك
+    apply_logo_overlay يعيد المحاولة بـ libx264 عند أي فشل. النتيجة
+    مخزّنة لكل مسار ffmpeg طوال عمر العملية.
+    """
+    ffmpeg_bin = ffmpeg_bin or shutil.which("ffmpeg")
+    if not ffmpeg_bin:
+        return False
+    if ffmpeg_bin in _NVENC_CACHE:
+        return _NVENC_CACHE[ffmpeg_bin]
+    available = False
+    try:
+        result = subprocess.run(
+            [ffmpeg_bin, "-hide_banner", "-encoders"],
+            capture_output=True, text=True, timeout=15,
+        )
+        available = result.returncode == 0 and "h264_nvenc" in (result.stdout or "")
+    except (OSError, subprocess.TimeoutExpired):
+        available = False
+    _NVENC_CACHE[ffmpeg_bin] = available
+    return available
+
+
+# مهلة كل محاولة ترميز شعار؛ محاولتان كحد أقصى (NVENC ثم libx264
+# مرة واحدة) فالأسوأ محدود بضعفها، ولا إعادة عند فشل libx264 نفسه.
+LOGO_ENCODE_TIMEOUT_SECONDS = 1800
+
+
+def _logo_encoder_args(use_nvenc):
+    """وسائط ترميز الفيديو لتركيب الشعار: NVENC سريع أو libx264 احتياطي."""
+    if use_nvenc:
+        return ["-c:v", "h264_nvenc", "-preset", "p5", "-cq", "20",
+                "-b:v", "0", "-pix_fmt", "yuv420p"]
+    return ["-c:v", "libx264", "-preset", "veryfast", "-crf", "20"]
 
 def probe_video(path):
     """يعيد (العرض، الارتفاع، المدة بالثواني) عبر ffprobe.
@@ -248,12 +290,43 @@ def _ffmpeg_error_detail(stderr):
     return redact_sensitive_text("\n".join(lines[-4:]))[-500:]
 
 
+def _run_logo_encode_attempt(cmd, tail, use_nvenc, out_path, source_duration):
+    """محاولة ترميز شعار واحدة؛ يعيد None عند النجاح أو نص سبب الفشل.
+
+    كل أسباب الفشل موحّدة هنا حتى يغطي رجوع NVENC إلى libx264 أياً
+    منها: مهلة منتهية، خطأ نظام عند تشغيل ffmpeg، رمز خروج غير
+    صفري، إخراج مفقود/فارغ، ومدة إخراج لا تطابق المصدر (ملف مبتور
+    رغم رمز خروج صفري). فشل libx264 نفسه نهائي بلا إعادة.
+    """
+    try:
+        proc = subprocess.run(
+            cmd + _logo_encoder_args(use_nvenc) + tail,
+            capture_output=True, text=True,
+            timeout=LOGO_ENCODE_TIMEOUT_SECONDS)
+    except subprocess.TimeoutExpired:
+        return (f"انتهت مهلة ترميز الشعار "
+                f"({LOGO_ENCODE_TIMEOUT_SECONDS} ثانية)")
+    except OSError as error:
+        return f"تعذر تشغيل FFmpeg لتركيب الشعار: {redact_sensitive_text(error)}"
+    if (proc.returncode != 0 or not os.path.isfile(out_path)
+            or os.path.getsize(out_path) <= 0):
+        return _ffmpeg_error_detail(proc.stderr) or "لم يُنشأ ملف صالح"
+    _, _, output_duration = probe_video(out_path)
+    if not durations_match(source_duration, output_duration):
+        logging.warning(
+            "رفض فيديو الشعار: مدة الإخراج %.2f ثانية مقابل %.2f للمصدر؛ الملف مبتور غالباً",
+            output_duration, source_duration,
+        )
+        return "مدة الإخراج أقصر بكثير من المصدر؛ الملف مبتور غالباً"
+    return None
+
+
 def apply_logo_overlay(input_path, logo_path, position_name="أعلى اليمين",
                        scale_pct=8, opacity=100, cover_old=True,
                        landscape_cover_width_pct=20, landscape_cover_height_pct=19,
                        portrait_cover_width_pct=25, portrait_cover_height_pct=12,
                        secondary_enabled=False, secondary_cover_old=False,
-                       plate=True, log_cb=None):
+                       plate=True, log_cb=None, hw_encode=True):
     if not os.path.isfile(logo_path):
         if log_cb:
             log_cb("ملف الشعار غير موجود — أوقف الرفع حتى لا يُنشر الفيديو بلا شعار")
@@ -318,31 +391,35 @@ def apply_logo_overlay(input_path, logo_path, position_name="أعلى اليمي
             cmd.extend([
                 "-filter_complex", build_overlay_filter(
                     position_name, margin, secondary_enabled, secondary_position),
-                "-map", "[vout]", "-map", "0:a?", "-c:v", "libx264",
-                "-preset", "veryfast", "-crf", "20", "-c:a", "copy",
-                "-movflags", "+faststart", out_path,
+                "-map", "[vout]", "-map", "0:a?",
             ])
+            tail = ["-c:a", "copy", "-movflags", "+faststart", out_path]
             if log_cb:
                 message = "تركيب بطاقة الشعار الاحترافية"
                 if secondary_enabled:
                     message += " مع العلامة الثانوية"
                 log_cb(message + "…")
-            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=1800)
-        if proc.returncode != 0 or not os.path.isfile(out_path) or os.path.getsize(out_path) <= 0:
-            detail = _ffmpeg_error_detail(proc.stderr)
-            logging.warning("ffmpeg logo overlay failed: %s", detail or "no output")
+            # NVENC أولاً إن توفر (الفيديوهات الطويلة علّقت الدورة بترميز
+            # المعالج)؛ أي فشل — رمز خروج، مهلة، خطأ نظام، إخراج فارغ
+            # أو مدة مبتورة — يعيد المحاولة مرة واحدة فقط بـ libx264
+            # فلا يضيع المقطع بسبب تعريف/جلسة بلا GPU، وفشل libx264
+            # نفسه نهائي. كل محاولة بمهلة LOGO_ENCODE_TIMEOUT_SECONDS
+            # فالأسوأ محدود بمحاولتين.
+            use_nvenc = bool(hw_encode) and nvenc_available(ffmpeg_bin)
+            failure = _run_logo_encode_attempt(
+                cmd, tail, use_nvenc, out_path, source_duration)
+            if use_nvenc and failure is not None:
+                logging.warning(
+                    "NVENC logo overlay failed, retrying with libx264: %s",
+                    failure)
+                if log_cb:
+                    log_cb("فشل ترميز NVENC؛ إعادة المحاولة بترميز المعالج…")
+                failure = _run_logo_encode_attempt(
+                    cmd, tail, False, out_path, source_duration)
+        if failure is not None:
+            logging.warning("ffmpeg logo overlay failed: %s", failure)
             if log_cb:
-                log_cb(f"فشل تركيب الشعار: {detail or 'لم يُنشأ ملف صالح'}. تحقق من FFmpeg والملف والشعار.")
-            os.unlink(out_path)
-            return None
-        _, _, output_duration = probe_video(out_path)
-        if not durations_match(source_duration, output_duration):
-            logging.warning(
-                "رفض فيديو الشعار: مدة الإخراج %.2f ثانية مقابل %.2f للمصدر؛ الملف مبتور غالباً",
-                output_duration, source_duration,
-            )
-            if log_cb:
-                log_cb("فشل تركيب الشعار: مدة الإخراج أقصر بكثير من المصدر؛ الملف مبتور غالباً.")
+                log_cb(f"فشل تركيب الشعار: {failure}. تحقق من FFmpeg والملف والشعار.")
             os.unlink(out_path)
             return None
         if os.name == "posix" and not restrict_file_permissions(out_path):

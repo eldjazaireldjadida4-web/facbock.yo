@@ -86,9 +86,11 @@ def _request(server, method, path, token=None, body=None, header="X-Bridge-Token
 def test_bridge_disabled_by_default():
     cfg = configparser.ConfigParser(interpolation=None)
     settings = app.bridge_settings_from_config(cfg)
-    assert settings == {"enabled": False, "port": bridge.DEFAULT_PORT, "token": ""}
+    assert settings == {"enabled": False, "port": bridge.DEFAULT_PORT, "token": "",
+                        "autostart": False}
     assert ("BRIDGE", "ENABLED", "false") in app.UI_KEYS
     assert ("BRIDGE", "TOKEN", "") in app.UI_KEYS
+    assert ("BRIDGE", "AUTOSTART", "false") in app.UI_KEYS
 
 
 def test_bridge_refuses_weak_token(tmp_path):

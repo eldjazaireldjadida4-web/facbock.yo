@@ -308,10 +308,10 @@ def test_cli_entry_point_dispatches_dry_run(monkeypatch):
     monkeypatch.setattr(
         app,
         "run_cli",
-        lambda dry_run=False, once=False: calls.append((dry_run, once)) or 7,
+        lambda dry_run=False, once=False, dry_run_limit=None: calls.append((dry_run, once, dry_run_limit)) or 7,
     )
     assert app.main(["--cli", "--dry-run"]) == 7
-    assert calls == [(True, False)]
+    assert calls == [(True, False, None)]
 
 def test_cli_version_is_available(capsys):
     with pytest.raises(SystemExit) as result:
@@ -337,10 +337,10 @@ def test_cli_entry_point_dispatches_once(monkeypatch):
     monkeypatch.setattr(
         app,
         "run_cli",
-        lambda dry_run=False, once=False: calls.append((dry_run, once)) or 9,
+        lambda dry_run=False, once=False, dry_run_limit=None: calls.append((dry_run, once, dry_run_limit)) or 9,
     )
     assert app.main(["--cli", "--once"]) == 9
-    assert calls == [(False, True)]
+    assert calls == [(False, True, None)]
 
 
 def test_publication_requires_manual_review_or_explicit_opt_in():

@@ -1,6 +1,6 @@
 """
 ╔══════════════════════════════════════════════════════════════╗
-║   FB → YouTube Uploader  v4.49.49 PRO — Reliable Core      ║
+║   FB → YouTube Uploader  v4.49.50 PRO — Reliable Core      ║
 ║   سجل رفع آمن • سحب أوضح • إعدادات اعتماديات موحّدة         ║
 ╚══════════════════════════════════════════════════════════════╝
 """
@@ -97,6 +97,7 @@ from media_processing import (
     ffmpeg_available,
     find_hot_segment,
     generate_thumbnail,
+    nvenc_available,
     probe_video,
     remove_thumbnail_preview,
     render_thumbnail_title_from_base,
@@ -279,6 +280,14 @@ FAILED_QUEUE_MAX_AGE_DAYS = 14    # تقليم عناصر الفشل الأقد�
 CHANNEL_INDEX_FILE  = _app_path("channel_video_index.json")
 RIGHTS_MANIFEST_FILE = _app_path("rights_manifest.json")
 BRIDGE_REPORTS_FILE = _app_path("bridge_reports.json")
+# حد عناصر دورة المحاكاة: غرضها الاختبار السريع لا معالجة القائمة كلها
+# (محاكاة حية 2026-12-20 عالجت 128 عنصراً لساعات). 0 في الإعدادات يعني
+# بلا حد في CLI الصريح فقط؛ محاكاة الجسر محدودة دائماً من جهة الخادم.
+DEFAULT_DRY_RUN_LIMIT = 10
+# سقف محاكاة الجسر من جهة الخادم، مطابق لحد التحقق في
+# settings_validation (DRY_RUN_LIMIT بين 0 و1000) حتى لا تمرّر قيمة
+# config ضخمة كُتبت يدوياً وتجاوزت التحقق.
+MAX_BRIDGE_DRY_RUN_LIMIT = 1000
 CHANNEL_INDEX_TTL_SECONDS = 24 * 60 * 60
 # بعد فشل تحديث فهرس القناة (مثلاً الشبكة مقطوعة) لا تُعاد المحاولة
 # لكل عنصر في الدورة؛ تُستخدم النسخة المحلية بهدوء حتى انقضاء هذه المدة.
@@ -340,7 +349,8 @@ __all__ = [
     "cut_shorts_clip", "find_hot_segment", "generate_thumbnail",
     "remove_thumbnail_preview", "render_thumbnail_title_from_base",
     "upload_thumbnail", "THUMB_BUDGET_UNITS",
-    "apply_logo_overlay", "ffmpeg_available", "LOGO_POSITIONS", "SHORTS_MIN_SOURCE",
+    "apply_logo_overlay", "ffmpeg_available", "nvenc_available", "LOGO_POSITIONS",
+    "SHORTS_MIN_SOURCE",
     "probe_video", "THUMB_CANDIDATE_COUNT", "THUMB_HEIGHT", "THUMB_WIDTH",
     "YOUTUBE_THUMB_MAX_BYTES", "_clean_thumbnail_title", "_draw_thumbnail_title",
     "_extract_thumbnail_candidates", "_fit_thumbnail_lines", "_load_caption_font",
@@ -1594,10 +1604,145 @@ def bridge_settings_from_config(cfg=None):
     except (ValueError, configparser.Error):
         port = bridge_module.DEFAULT_PORT
     try:
+        autostart = cfg.getboolean("BRIDGE", "AUTOSTART", fallback=False)
+    except (ValueError, configparser.Error):
+        autostart = False
+    try:
         token = cfg.get("BRIDGE", "TOKEN", fallback="").strip()
     except (ValueError, configparser.Error):
         token = ""
-    return {"enabled": bool(enabled), "port": port, "token": token}
+    return {"enabled": bool(enabled), "port": port, "token": token,
+            "autostart": bool(autostart)}
+
+
+def _config_bool(section, key, fallback=False):
+    try:
+        return config.getboolean(section, key, fallback=fallback)
+    except (ValueError, configparser.Error):
+        return fallback
+
+
+def _config_int(section, key, fallback=0):
+    try:
+        return config.getint(section, key, fallback=fallback)
+    except (ValueError, configparser.Error):
+        return fallback
+
+
+def dry_run_limit_from_settings(settings, *, bridge=False):
+    """حد عناصر المحاكاة الفعّال؛ 0 يعني بلا حد (CLI الصريح فقط).
+
+    محاكاة الجسر محدودة دائماً: قيمة 0 أو سالبة في الإعدادات تعود إلى
+    الافتراضي، وقيمة ضخمة تُقصّ إلى MAX_BRIDGE_DRY_RUN_LIMIT، وجسم
+    طلب الجسر لا يصل إلى هنا أصلاً فلا يستطيع رفع الحد.
+    """
+    try:
+        limit = int(settings.get("dry_run_limit", DEFAULT_DRY_RUN_LIMIT))
+    except (TypeError, ValueError):
+        limit = DEFAULT_DRY_RUN_LIMIT
+    if bridge:
+        if limit <= 0:
+            return DEFAULT_DRY_RUN_LIMIT
+        return min(limit, MAX_BRIDGE_DRY_RUN_LIMIT)
+    return max(0, limit)
+
+
+# ─── تشغيل الجسر تلقائياً عند تسجيل الدخول (Windows، اختياري) ───
+# مفتاح Run في HKCU: بلا صلاحية مسؤول، للمستخدم الحالي فقط، ويشغّل
+# `--bridge-autostart-run` وحده (لا واجهة ولا دورات). هذا الوضع مميّز
+# عن `--bridge` اليدوي: يحترم BRIDGE.ENABLED وBRIDGE.AUTOSTART معاً
+# ويخرج بهدوء إن لم يكونا مفعّلين، فتسجيل قديم باقٍ في Run لا يعيد
+# تشغيل جسر عطّله المستخدم. حد أمان الجسر كما هو: استماع محلي ورمز قوي.
+BRIDGE_AUTOSTART_VALUE = "facbock-yo-bridge"
+BRIDGE_AUTOSTART_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
+
+
+def bridge_autostart_command():
+    """أمر تشغيل الجسر عند تسجيل الدخول كما يُسجَّل في مفتاح Run."""
+    if getattr(sys, "frozen", False):
+        return f'"{sys.executable}" --bridge-autostart-run'
+    script = os.path.join(APP_DIRECTORY, "fb_youtube_uploader_v49_pro.py")
+    return f'"{sys.executable}" "{script}" --bridge-autostart-run'
+
+
+def set_bridge_autostart(enabled):
+    """يسجّل/يحذف تشغيل الجسر عند تسجيل الدخول؛ يعيد (نجاح، رسالة).
+
+    Windows فقط؛ غيره no-op برسالة واضحة. لا يلمس إعدادات الجسر نفسها:
+    التفعيل والرمز يبقيان شرط البدء عند كل تشغيل.
+    """
+    if os.name != "nt":
+        return False, "التشغيل التلقائي للجسر متاح على Windows فقط."
+    try:
+        import winreg
+    except ImportError:
+        return False, "تعذر الوصول إلى سجل Windows (winreg غير متاح)."
+    try:
+        with winreg.OpenKey(
+                winreg.HKEY_CURRENT_USER, BRIDGE_AUTOSTART_KEY, 0,
+                winreg.KEY_SET_VALUE) as key:
+            if enabled:
+                winreg.SetValueEx(key, BRIDGE_AUTOSTART_VALUE, 0,
+                                  winreg.REG_SZ, bridge_autostart_command())
+            else:
+                try:
+                    winreg.DeleteValue(key, BRIDGE_AUTOSTART_VALUE)
+                except FileNotFoundError:
+                    pass
+    except OSError as error:
+        return False, f"تعذر تحديث تشغيل الجسر التلقائي في سجل Windows: {error}"
+    if enabled:
+        return True, "سيبدأ الجسر تلقائياً عند تسجيل الدخول إلى Windows."
+    return True, "أُلغي تشغيل الجسر التلقائي عند تسجيل الدخول."
+
+
+def bridge_autostart_registered_command():
+    """قيمة Run الفعلية المسجلة حالياً، أو None إن لم توجد قيمة.
+
+    القيمة الفارغة تُعاد كما هي (وجودها تسجيل قديم يجب حذفه/إصلاحه)،
+    وNone تعني غياب القيمة أو تعذّر قراءتها أو نظاماً غير Windows.
+    """
+    if os.name != "nt":
+        return None
+    try:
+        import winreg
+        with winreg.OpenKey(
+                winreg.HKEY_CURRENT_USER, BRIDGE_AUTOSTART_KEY, 0,
+                winreg.KEY_QUERY_VALUE) as key:
+            value, _kind = winreg.QueryValueEx(key, BRIDGE_AUTOSTART_VALUE)
+        return str(value)
+    except (ImportError, OSError):
+        return None
+
+
+def bridge_autostart_registered():
+    """هل القيمة المسجلة هي أمر التشغيل التلقائي الحالي نفسه؟
+
+    قيمة غير فارغة بمسار قديم/منقول أو بالأمر اليدوي `--bridge` ليست
+    تسجيلاً صحيحاً: تُعدّ غير مسجلة حتى تُعاد كتابتها بالأمر الحالي.
+    """
+    return bridge_autostart_registered_command() == bridge_autostart_command()
+
+
+def sync_bridge_autostart(log_cb=None):
+    """يطابق تسجيل التشغيل التلقائي مع الإعدادات المحفوظة.
+
+    يُسجَّل فقط إن كان الجسر مفعّلاً والتشغيل التلقائي مفعّلاً معاً؛
+    إطفاء أيٍّ منهما يحذف التسجيل فلا يبدأ جسر معطّل عند تسجيل الدخول.
+    القيمة الفعلية تُقارن بالأمر الحالي: مسار قديم/منقول يُعاد كتابته
+    عند بقاء التشغيل مطلوباً، ويُحذف عند إطفائه ولو لم يطابق الأمر.
+    """
+    settings = bridge_settings_from_config()
+    wanted = bool(settings["enabled"] and settings["autostart"])
+    actual = bridge_autostart_registered_command()
+    if wanted and actual == bridge_autostart_command():
+        return True, ""
+    if not wanted and actual is None:
+        return True, ""
+    ok, message = set_bridge_autostart(wanted)
+    if log_cb and message:
+        log_cb(message if ok else f"تنبيه: {message}")
+    return ok, message
 
 
 def _bridge_history_videos(since_epoch):
@@ -1779,6 +1924,8 @@ def _bridge_dry_run_action(is_busy_cb=None):
         try:
             settings = build_cli_settings()
             settings["dry_run"] = True
+            settings["dry_run_limit"] = dry_run_limit_from_settings(
+                settings, bridge=True)
             settings["review_before_upload"] = False
             settings["cli_mode"] = True
             pages = [p for p in load_pages() if p.get("enabled", True)]
@@ -3325,6 +3472,7 @@ class App:
             ("BRIDGE", "ENABLED"): b(self.bridge_enabled_var),
             ("BRIDGE", "PORT"): g(self.bridge_port_e),
             ("BRIDGE", "TOKEN"): g(self.bridge_token_e),
+            ("BRIDGE", "AUTOSTART"): b(self.bridge_autostart_var),
             ("STUDIO", "PG_SCROLL"): g(self.pg_scroll),
             ("STUDIO", "PG_LIMIT"): g(self.pg_limit),
             ("AI", "ENABLED"): b(self.ai_enabled_var),
@@ -3341,12 +3489,22 @@ class App:
     def _bridge_is_busy(self):
         return bool(self._watching or (self._thread is not None and self._thread.is_alive()))
 
+    def _on_bridge_enabled_toggle(self):
+        """إطفاء خانة تفعيل الجسر يطفئ خانة التشغيل التلقائي معها.
+
+        التشغيل التلقائي بلا جسر مفعّل حالة يرفضها التحقق؛ إطفاؤها هنا
+        يمنع حفظ إعداد متناقض أو بقاء تسجيل Run لجسر معطّل.
+        """
+        if not self.bridge_enabled_var.get():
+            self.bridge_autostart_var.set(False)
+
     def _sync_bridge_from_ui(self):
         """يطابق خادم الجسر مع الإعدادات المحفوظة ويحدّث مؤشر الحالة."""
         if getattr(self, "_closing", False):
             return
         server, error = sync_bridge_server(
             is_busy_cb=self._bridge_is_busy, log_cb=self._log)
+        sync_bridge_autostart(log_cb=self._log)
         label = getattr(self, "bridge_status_lbl", None)
         if label is None:
             return
@@ -3613,6 +3771,8 @@ class App:
                     text(self.bridge_port_e, v)
                 elif (section, key) == ("BRIDGE", "TOKEN"):
                     text(self.bridge_token_e, v)
+                elif (section, key) == ("BRIDGE", "AUTOSTART"):
+                    onoff(self.bridge_autostart_var, v)
                 elif (section, key) == ("STUDIO", "PG_SCROLL"):
                     text(self.pg_scroll, v)
                 elif (section, key) == ("STUDIO", "PG_LIMIT"):
@@ -4388,7 +4548,14 @@ class App:
             inn4,
             text="تفعيل الجسر المحلي (تقارير + فحص جاهزية + محاكاة فقط؛ لا رفع حي عن بُعد)",
             variable=self.bridge_enabled_var,
+            command=self._on_bridge_enabled_toggle,
         ).pack(anchor="w")
+        self.bridge_autostart_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(
+            inn4,
+            text="تشغيل الجسر تلقائياً عند تسجيل الدخول إلى Windows (يتطلب تفعيل الجسر أعلاه)",
+            variable=self.bridge_autostart_var,
+        ).pack(anchor="w", pady=2)
         r4 = tk.Frame(inn4, bg=CARD); r4.pack(fill="x", pady=6)
         tk.Label(r4, text="المنفذ المحلي:", bg=CARD, fg=TXT).pack(side="left")
         self.bridge_port_e = PEntry(r4, width=8); self.bridge_port_e.insert(0, "8765")
@@ -6614,6 +6781,7 @@ class App:
             "max_delay": max_delay,
             "privacy": self.priv_var.get(),
             "dry_run": dry_run,
+            "dry_run_limit": _config_int("SETTINGS", "DRY_RUN_LIMIT", DEFAULT_DRY_RUN_LIMIT),
             "content_review_enabled": content_review_enabled,
             "cutter_root": cutter_root,
             "allow_public_automation": allow_public_automation,
@@ -6659,6 +6827,7 @@ class App:
             "logo_plate": self.plate_var.get(),
             "logo_secondary_enabled": self.secondary_var.get(),
             "logo_secondary_cover_old": self.secondary_cover_var.get(),
+            "logo_hw_encode": _config_bool("STUDIO", "LOGO_HW_ENCODE", True),
             "playlist_id": self.playlist_e.get().strip(),
             "review_before_upload": self.review_before_upload_var.get(),
             "rights_auto_draft": self.rights_auto_draft_var.get(),
@@ -7102,6 +7271,18 @@ class App:
         # سيجعل العامل يحاول تنزيلها كفيديو جديد. تُبقى للمطابقة اليدوية فقط.
         process_list = [dict(it, retry=True) for it in failed_q if not is_shorts_marker(it)] + fresh
         failed_q = held_duplicate_q
+        if settings.get("dry_run"):
+            dry_limit = dry_run_limit_from_settings(settings)
+            if dry_limit and len(process_list) > dry_limit:
+                deferred = process_list[dry_limit:]
+                process_list = process_list[:dry_limit]
+                self._requeue_unprocessed(failed_q, deferred)
+                save_failed_queue(failed_q)
+                self._log(
+                    f"محاكاة محدودة: تُعالج أول {dry_limit} عنصر فقط "
+                    f"(حد SETTINGS.DRY_RUN_LIMIT) وأُجّل {len(deferred)} "
+                    "عنصراً للدورة القادمة؛ المحاكاة للاختبار السريع لا "
+                    "لمعالجة القائمة كلها.")
         total = len(process_list)
         if total == 0:
             if held_duplicate_q:
@@ -7542,7 +7723,8 @@ class App:
                     landscape_cover_width_pct=settings["logo_cover_width"],
                     secondary_enabled=settings.get("logo_secondary_enabled", False),
                     secondary_cover_old=settings.get("logo_secondary_cover_old", True),
-                    log_cb=self._log)
+                    log_cb=self._log,
+                    hw_encode=settings.get("logo_hw_encode", True))
                 if branded_path:
                     video_data["original_file"] = video_data["file"]
                     video_data["file"] = branded_path
@@ -8841,6 +9023,7 @@ UI_KEYS = [
     ("SETTINGS", "MAX_ATTEMPTS", "3"),
     ("SETTINGS", "MIN_DISK_GB", "2"),
     ("SETTINGS", "DRY_RUN", "false"),
+    ("SETTINGS", "DRY_RUN_LIMIT", "10"),
     ("SETTINGS", "CHECK_FOR_UPDATES", "true"),
     ("WATCH", "INTERVAL_MINUTES", "10"),
     ("WATCH", "FAST_SCRAPE", "true"),
@@ -8867,6 +9050,7 @@ UI_KEYS = [
     ("STUDIO", "LOGO_PLATE", "false"),
     ("STUDIO", "LOGO_SECONDARY", "false"),
     ("STUDIO", "LOGO_SECONDARY_COVER_OLD", "true"),
+    ("STUDIO", "LOGO_HW_ENCODE", "true"),
     ("STUDIO", "PLAYLIST_ID", ""),
     ("STUDIO", "REVIEW_BEFORE_UPLOAD", "true"),
     ("STUDIO", "RIGHTS_AUTO_DRAFT", "true"),
@@ -8902,6 +9086,7 @@ UI_KEYS = [
     ("BRIDGE", "ENABLED", "false"),
     ("BRIDGE", "PORT", "8765"),
     ("BRIDGE", "TOKEN", ""),
+    ("BRIDGE", "AUTOSTART", "false"),
 ]
 
 def load_ui_values(config_path=None):
@@ -9044,6 +9229,7 @@ def build_cli_settings(cfg=None):
         "logo_plate": gb("STUDIO", "LOGO_PLATE", False),
         "logo_secondary_enabled": gb("STUDIO", "LOGO_SECONDARY", False),
         "logo_secondary_cover_old": gb("STUDIO", "LOGO_SECONDARY_COVER_OLD", True),
+        "logo_hw_encode": gb("STUDIO", "LOGO_HW_ENCODE", True),
         "playlist_id": g("STUDIO", "PLAYLIST_ID", ""),
         "review_before_upload": False,
         "rights_auto_draft": gb("STUDIO", "RIGHTS_AUTO_DRAFT", True),
@@ -9066,6 +9252,7 @@ def build_cli_settings(cfg=None):
             else "base"
         ),
         "dry_run": gb("SETTINGS", "DRY_RUN", False),
+        "dry_run_limit": gi("SETTINGS", "DRY_RUN_LIMIT", DEFAULT_DRY_RUN_LIMIT),
         "content_review_enabled": content_review_enabled,
         "content_review_config_error": content_review_config_error,
         "cutter_root": g("SAFETY", "CUTTER_ROOT", "").strip(),
@@ -9154,7 +9341,7 @@ def _configure_cli_logger():
     return logger
 
 
-def run_cli(dry_run=False, once=False, preflight_only=False):
+def run_cli(dry_run=False, once=False, preflight_only=False, dry_run_limit=None):
     """تشغيل فحص الجاهزية أو المراقبة المستمرة أو دورة واحدة دون واجهة."""
     try:
         settings = build_cli_settings()
@@ -9165,6 +9352,8 @@ def run_cli(dry_run=False, once=False, preflight_only=False):
         return 2
     if dry_run:
         settings["dry_run"] = True
+    if dry_run_limit is not None:
+        settings["dry_run_limit"] = dry_run_limit
     if preflight_only:
         return _run_cli_preflight(settings)
     shim = object.__new__(App)
@@ -9225,7 +9414,9 @@ def run_cli(dry_run=False, once=False, preflight_only=False):
     print(f" الصفحات: {len(pages)} | الوضع: {mode}")
     print(f" الحساب: {settings['account']} | كوكيز: {'مفعّلة' if settings['cookies_enabled'] else 'غير مفعّلة'}")
     if settings.get("dry_run"):
-        print(" وضع المحاكاة (DRY-RUN): كل شيء يعمل بدون رفع فعلي إلى YouTube")
+        limit = dry_run_limit_from_settings(settings)
+        print(" وضع المحاكاة (DRY-RUN): كل شيء يعمل بدون رفع فعلي إلى YouTube"
+              + (f" — حد العناصر: {limit}" if limit else " — بلا حد عناصر"))
     print(" للإيقاف: Ctrl+C")
     print("═══════════════════════════════════════════")
     interrupted = False
@@ -9240,13 +9431,63 @@ def run_cli(dry_run=False, once=False, preflight_only=False):
     return automation_exit_code(shim._uiq.result, interrupted=interrupted)
 
 
-def run_bridge_cli():
+def run_bridge_autostart_cli(action):
+    """--bridge-autostart on/off: تسجيل تشغيل الجسر عند تسجيل الدخول.
+
+    on يشترط جسراً مفعّلاً برمز قوي في الإعدادات (التشغيل التلقائي لا
+    يفعّل جسراً معطّلاً) ويحفظ BRIDGE.AUTOSTART في config.ini؛ off يحذف
+    التسجيل ويحفظ الإطفاء.
+    """
+    settings = bridge_settings_from_config()
+    if action == "on":
+        errors = bridge_module.bridge_config_errors(
+            settings["enabled"], settings["port"], settings["token"])
+        if not settings["enabled"] or errors:
+            print("فعّل الجسر أولاً في الواجهة مع رمز قوي، ثم فعّل التشغيل التلقائي.")
+            for error in errors:
+                print(f"• {error}")
+            return 2
+    ok, message = set_bridge_autostart(action == "on")
+    if not ok:
+        print(message)
+        return 2
+    cfg = config
+    if not cfg.has_section("BRIDGE"):
+        cfg.add_section("BRIDGE")
+    cfg.set("BRIDGE", "AUTOSTART", "true" if action == "on" else "false")
+    try:
+        _write_config_atomically(cfg, CONFIG_FILE)
+    except OSError as error:
+        print(f"سُجّل التشغيل التلقائي لكن تعذر حفظ الإعداد: {error}")
+        return 2
+    print(message)
+    return 0
+
+
+def run_bridge_autostart_run_cli():
+    """وضع مفتاح Run عند تسجيل الدخول: يحترم ENABLED وAUTOSTART معاً.
+
+    تسجيل قديم باقٍ في Run بعد إطفاء الجسر أو التشغيل التلقائي يجب
+    ألا يعيد تشغيل الجسر خلافاً للإعدادات: يخرج بهدوء (0) دون بدء
+    أي خادم. عند تفعيلهما معاً يشغّل الجسر وحده كـ --bridge لكن بلا
+    فرض تفعيل. يختلف عن --bridge اليدوي الذي يفرض التفعيل قصداً.
+    """
+    settings = bridge_settings_from_config()
+    if not (settings["enabled"] and settings["autostart"]):
+        print("تشغيل الجسر التلقائي معطّل في الإعدادات؛ لن يبدأ الجسر.")
+        return 0
+    return run_bridge_cli(force_enable=False)
+
+
+def run_bridge_cli(force_enable=True):
     """تشغيل جسر التقارير وحده في المقدمة (للاختبار أو جهاز بلا واجهة).
 
-    يفرض التفعيل لكنه يحترم شرط الرمز: بلا رمز قوي في [BRIDGE] يرفض
-    البدء. لا دورات تلقائية هنا؛ المحاكاة والفحص يأتيان عبر الجسر فقط.
+    الوضع اليدوي (--bridge) يفرض التفعيل لكنه يحترم شرط الرمز: بلا
+    رمز قوي في [BRIDGE] يرفض البدء. وضع التشغيل التلقائي يمرّر
+    force_enable=False بعد فحص ENABLED+AUTOSTART. لا دورات تلقائية
+    هنا؛ المحاكاة والفحص يأتيان عبر الجسر فقط.
     """
-    server, error = sync_bridge_server(force_enable=True)
+    server, error = sync_bridge_server(force_enable=force_enable)
     if error or server is None:
         print(f"تعذر بدء جسر التقارير: {error or 'إعدادات غير صالحة.'}")
         print("فعّل [BRIDGE] في config.ini وولّد رمزاً قوياً من الواجهة أولاً.")
@@ -9439,6 +9680,14 @@ def main(argv=None):
     parser.add_argument("--once", action="store_true", help="معالجة دورة واحدة ثم التوقف؛ يتطلب --cli")
 
     parser.add_argument("--dry-run", action="store_true", help="محاكاة دون رفع؛ يتطلب --cli")
+    parser.add_argument(
+        "--dry-run-limit", type=int, default=None, metavar="N",
+        help="حد عناصر المحاكاة (الافتراضي من SETTINGS.DRY_RUN_LIMIT = 10؛ 0 = بلا حد)",
+    )
+    parser.add_argument(
+        "--bridge-autostart", choices=("on", "off"), default=None,
+        help="تشغيل الجسر تلقائياً عند تسجيل الدخول إلى Windows (on/off)",
+    )
     parser.add_argument("--preflight", action="store_true", help="فحص كل متطلبات التشغيل دون سحب أو رفع")
     parser.add_argument(
         "--bridge",
@@ -9446,11 +9695,29 @@ def main(argv=None):
         help="تشغيل جسر التقارير المحلي وحده في المقدمة (يتطلب رمزاً قوياً في [BRIDGE])",
     )
     parser.add_argument(
+        "--bridge-autostart-run",
+        action="store_true",
+        help=("وضع مفتاح Run عند تسجيل الدخول: يشغّل الجسر وحده فقط إن كان "
+              "BRIDGE.ENABLED وBRIDGE.AUTOSTART مفعّلين معاً، وإلا يخرج بهدوء"),
+    )
+    parser.add_argument(
         "--repair-state",
         action="store_true",
         help="عزل ملفات الحالة التالفة (نسخة .corrupt-*) حتى تعمل الواجهة من جديد",
     )
     args = parser.parse_args(argv)
+    if args.bridge_autostart and (args.bridge or args.bridge_autostart_run
+                                  or args.cli or args.once or args.dry_run
+                                  or args.preflight or args.repair_state):
+        parser.error("--bridge-autostart cannot be combined with other modes")
+    if args.bridge_autostart_run and (args.bridge or args.cli or args.once
+                                      or args.dry_run or args.preflight
+                                      or args.repair_state):
+        parser.error("--bridge-autostart-run cannot be combined with other modes")
+    if args.dry_run_limit is not None and not args.dry_run:
+        parser.error("--dry-run-limit requires --dry-run")
+    if args.dry_run_limit is not None and args.dry_run_limit < 0:
+        parser.error("--dry-run-limit must be 0 or greater")
     if args.bridge and (args.cli or args.once or args.dry_run or args.preflight or args.repair_state):
         parser.error("--bridge cannot be combined with --cli, --once, --dry-run, --preflight, or --repair-state")
     if args.repair_state and (args.cli or args.once or args.dry_run or args.preflight):
@@ -9459,14 +9726,19 @@ def main(argv=None):
         parser.error("--preflight cannot be combined with --cli, --once, or --dry-run")
     if (args.dry_run or args.once) and not args.cli:
         parser.error("--dry-run and --once require --cli")
+    if args.bridge_autostart:
+        return run_bridge_autostart_cli(args.bridge_autostart)
     if args.repair_state:
         return _repair_state_cli()
+    if args.bridge_autostart_run:
+        return run_bridge_autostart_run_cli()
     if args.bridge:
         return run_bridge_cli()
     if args.preflight:
         return run_cli(preflight_only=True)
     if args.cli:
-        return run_cli(dry_run=args.dry_run, once=args.once)
+        return run_cli(dry_run=args.dry_run, once=args.once,
+                       dry_run_limit=args.dry_run_limit)
     return gui_main()
 
 

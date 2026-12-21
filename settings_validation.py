@@ -31,6 +31,7 @@ BOOLEAN_SETTINGS = (
     ("STUDIO", "LOGO_PLATE"),
     ("STUDIO", "LOGO_SECONDARY"),
     ("STUDIO", "LOGO_SECONDARY_COVER_OLD"),
+    ("STUDIO", "LOGO_HW_ENCODE"),
     ("STUDIO", "REVIEW_BEFORE_UPLOAD"),
     ("STUDIO", "THUMBNAIL_ENABLED"),
     ("STUDIO", "SHORTS_CUT"),
@@ -42,6 +43,7 @@ BOOLEAN_SETTINGS = (
     ("SAFETY", "ENABLED"),
     ("SAFETY", "ALLOW_PUBLIC_AUTOMATION"),
     ("BRIDGE", "ENABLED"),
+    ("BRIDGE", "AUTOSTART"),
 )
 
 INTEGER_RANGES = {
@@ -68,6 +70,7 @@ INTEGER_RANGES = {
     ("STUDIO", "MIN_DURATION"): (0, 43200),
     ("STUDIO", "MAX_DURATION"): (0, 43200),
     ("BRIDGE", "PORT"): (1024, 65535),
+    ("SETTINGS", "DRY_RUN_LIMIT"): (0, 1000),  # 0 = بلا حد في CLI الصريح؛ الجسر يفرض حداً دائماً
 }
 
 # معرّفات تصنيفات YouTube المقبولة؛ أي رقم آخر يُرفض بـ400 invalidCategory.
@@ -216,6 +219,11 @@ def validate_configuration(cfg: configparser.ConfigParser) -> list[str]:
     }))
     # جسر التقارير: مفعّلاً بلا رمز قوي يعني واجهة تحكم مكشوفة؛ ارفض الحفظ.
     # ورمز غير لاتيني مكتوب يدوياً كان يعطّل الجسر؛ ارفضه برسالة واضحة.
+    if _boolean(cfg, "BRIDGE", "AUTOSTART", False) and not _boolean(cfg, "BRIDGE", "ENABLED", False):
+        errors.append(
+            "BRIDGE.AUTOSTART مفعّل والجسر نفسه معطّل؛ فعّل BRIDGE.ENABLED "
+            "مع رمز قوي أولاً أو عطّل التشغيل التلقائي."
+        )
     if _boolean(cfg, "BRIDGE", "ENABLED", False):
         from bridge import MIN_TOKEN_LENGTH, token_charset_ok
 
