@@ -24,7 +24,7 @@ def _parse_text(text: str) -> configparser.ConfigParser:
     return parser
 
 
-def _read_private_text(path: Path) -> str:
+def _read_private_text(path: Path, *, harden: bool = True) -> str:
     """يقرأ ملف إعدادات عادياً دون متابعة رابط رمزي، ويقيّد صلاحياته على نفس الواصف.
 
     فحص ``is_symlink()`` ثم الفتح بالاسم يترك فجوة TOCTOU: قد يُستبدل المسار
@@ -37,7 +37,7 @@ def _read_private_text(path: Path) -> str:
         info = os.fstat(descriptor)
         if not stat.S_ISREG(info.st_mode):
             raise OSError(errno.EINVAL, "configuration file is not a regular file", str(path))
-        if os.name == "posix":
+        if harden and os.name == "posix":
             try:
                 os.fchmod(descriptor, 0o600)
             except OSError as error:
@@ -135,6 +135,26 @@ def read_config(path: str | os.PathLike[str]) -> tuple[configparser.ConfigParser
             f"{config_path.name} cannot be read and has no valid backup."
         ) from (errors[-1] if errors else None)
     return configparser.ConfigParser(interpolation=None), None
+
+
+def read_config_strict(path: str | os.PathLike[str]) -> configparser.ConfigParser:
+    """قراءة صارمة للملف الأساسي فقط: بلا نسخ احتياطية وبلا أي كتابة.
+
+    تُستخدم في إعادة تحميل إعدادات الجسر: طلب قراءة (مثل GET /status)
+    يجب ألا يعيد كتابة config.ini من نسخة احتياطية ولا يمسّ بايتاته.
+    الملف المفقود/الفارغ/التالف/الرابط الرمزي يرفع استثناءً فيبقي
+    المستدعي النسخة السابقة في الذاكرة.
+    """
+    config_path = Path(path).expanduser()
+    if config_path.is_symlink():
+        raise ConfigRecoveryError(
+            "symbolic-link configuration files are not accepted"
+        )
+    # FileNotFoundError/OSError/UnicodeError/configparser.Error تنتشر كما هي.
+    parser = _parse_text(_read_private_text(config_path, harden=False))
+    if not parser.sections():
+        raise ConfigRecoveryError(f"{config_path.name} is empty.")
+    return parser
 
 
 def write_config_atomically(

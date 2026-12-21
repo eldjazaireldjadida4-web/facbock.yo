@@ -1,6 +1,6 @@
 """
 ╔══════════════════════════════════════════════════════════════╗
-║   FB → YouTube Uploader  v4.49.51 PRO — Reliable Core      ║
+║   FB → YouTube Uploader  v4.49.52 PRO — Reliable Core      ║
 ║   سجل رفع آمن • سحب أوضح • إعدادات اعتماديات موحّدة         ║
 ╚══════════════════════════════════════════════════════════════╝
 """
@@ -31,7 +31,8 @@ import http.cookiejar
 import urllib.error, urllib.request
 from urllib.parse import urlparse
 from datetime import datetime, timedelta, timezone
-from config_store import ConfigRecoveryError, read_config, write_config_atomically
+from config_store import (ConfigRecoveryError, read_config,
+                          read_config_strict, write_config_atomically)
 from console_encoding import reconfigure_std_streams_utf8
 from file_security import open_private_append, restrict_file_permissions
 from pipeline_errors import PipelineFailure
@@ -978,6 +979,31 @@ def append_history(record):
         return False
 
 
+_HISTORY_CAPTION_MAX = 1000
+_HISTORY_CAPTION_KEYS = ("caption", "source_caption", "title_hint",
+                         "source_title", "original_title", "description",
+                         "desc")
+
+
+def _source_caption_for_history(item, video_data=None):
+    """تسمية المصدر لحفظها في سجل الرفع، محدودة ومنقّحة من الأسرار.
+
+    بلا هذه التسمية تصبح أداة إعادة عنونة العدّادات ميتة عملياً:
+    السجلات الحقيقية لم تحمل أي تسمية فلا عنوان مقترح أبداً.
+    الأولوية لتسمية العنصر الملتقطة من المصدر، ثم بيانات الفيديو؛
+    القيم العامة (عدّاد/نص واجهة) تُتخطى بحثاً عن تسمية حقيقية.
+    """
+    for source in (item, video_data):
+        if not isinstance(source, dict):
+            continue
+        for key in _HISTORY_CAPTION_KEYS:
+            value = str(source.get(key) or "").strip()
+            if not value or is_generic_title(value):
+                continue
+            return redact_sensitive_text(value)[:_HISTORY_CAPTION_MAX].strip()
+    return ""
+
+
 def prune_failed_queue(items, max_age_days=14):
     """يحذف من قائمة الفشل العناصر الأقدم من العمر المسموح؛ عناوين ميتة لا تعود للدوران."""
     if not isinstance(items, list) or max_age_days <= 0:
@@ -1881,8 +1907,56 @@ def record_bridge_cycle_report(ctx, settings, stats, cycle_started_epoch):
         logging.exception("تعذر تسجيل تقرير دورة الجسر")
 
 
+_config_reload_lock = threading.Lock()
+
+
+def _reload_config_fresh():
+    """يعيد قراءة config.ini من القرص ويحدّث النسخة العامة، قراءة فقط.
+
+    طلبات الجسر (حالة/جاهزية/محاكاة) ترى تعديلات الإعدادات دون إعادة
+    تشغيل العملية: مسار الشعار والصفحات والحدود تُقرأ طازجة كل طلب.
+    تغيير [BRIDGE] ENABLED/PORT/TOKEN ما زال يتطلب إعادة تشغيل الجسر
+    لأن مقبس الاستماع والرمز يُثبَّتان عند بدء الخادم.
+
+    إعادة التحميل لا تكتب أبداً: ملف مفقود/فارغ/تالف يُبقي النسخة
+    السابقة في الذاكرة مع تحذير، ولا يُسترد من .bak1 ولا تُمسّ
+    بايتات config.ini — طلب GET /status لا يغيّر شيئاً على القرص.
+    الاسترداد من النسخ الاحتياطية يبقى لقراءة بدء التشغيل فقط.
+    """
+    global config
+    with _config_reload_lock:
+        try:
+            cfg = read_config_strict(CONFIG_FILE)
+        except Exception as error:
+            logging.warning(
+                "تعذر إعادة قراءة config.ini (%s)؛ أبقي الإعدادات السابقة "
+                "دون أي تعديل على الملف.",
+                redact_sensitive_text(str(error))[:200],
+            )
+            return config
+        config = cfg
+        return cfg
+
+
+def _queue_alert_threshold(cfg=None):
+    """حد تنبيه القائمة: 0 إطفاء صريح، وغير الصالح يعود للافتراضي 200.
+
+    قيمة سالبة أو غير رقمية لا تطفئ التنبيه بصمت، وقيمة ضخمة تُقصّ
+    إلى 100000 (حد التحقق في settings_validation).
+    """
+    cfg = cfg or config
+    try:
+        value = cfg.getint("SETTINGS", "QUEUE_ALERT_THRESHOLD", fallback=200)
+    except Exception:
+        return 200
+    if value < 0:
+        return 200
+    return min(value, 100000)
+
+
 def _bridge_status_payload(is_busy_cb=None):
     """حالة آمنة للقراءة: بلا أسرار ولا مسارات اعتماد ولا قيم إعدادات حساسة."""
+    cfg = _reload_config_fresh()
     try:
         queue_size = len(load_failed_queue())
     except Exception:
@@ -1908,11 +1982,11 @@ def _bridge_status_payload(is_busy_cb=None):
         except Exception:
             pass
     try:
-        dry_run_flag = config.getboolean("SETTINGS", "DRY_RUN", fallback=False)
+        dry_run_flag = cfg.getboolean("SETTINGS", "DRY_RUN", fallback=False)
     except (ValueError, configparser.Error):
         dry_run_flag = False
     try:
-        review_flag = config.getboolean("STUDIO", "REVIEW_BEFORE_UPLOAD", fallback=True)
+        review_flag = cfg.getboolean("STUDIO", "REVIEW_BEFORE_UPLOAD", fallback=True)
     except (ValueError, configparser.Error):
         review_flag = True
     return {
@@ -1922,7 +1996,7 @@ def _bridge_status_payload(is_busy_cb=None):
         "queue_size": queue_size,
         "dry_run": bool(dry_run_flag),
         "rights_gate_mode": (
-            config.get("STUDIO", "RIGHTS_GATE_MODE", fallback="strict").strip() or "strict"
+            cfg.get("STUDIO", "RIGHTS_GATE_MODE", fallback="strict").strip() or "strict"
         ).lower(),
         "review_before_upload": bool(review_flag),
         "totals": {
@@ -1932,12 +2006,17 @@ def _bridge_status_payload(is_busy_cb=None):
         },
         "last_cycle": last_cycle,
         "progress": progress,
+        "queue_alert": bool(
+            _queue_alert_threshold(cfg) > 0
+            and queue_size is not None
+            and queue_size > _queue_alert_threshold(cfg)
+        ),
     }
 
 
 def _bridge_preflight_payload():
     """فحص الجاهزية نفسه الذي يشغّله --preflight، بصيغة منظمة منقّحة."""
-    settings = build_cli_settings()
+    settings = build_cli_settings(_reload_config_fresh())
     code, report, errors = _collect_cli_preflight(settings)
     return {
         "ok": code == 0,
@@ -1996,7 +2075,7 @@ def _bridge_dry_run_action(is_busy_cb=None):
     def worker():
         global _bridge_dry_run_active
         try:
-            settings = build_cli_settings()
+            settings = build_cli_settings(_reload_config_fresh())
             settings["dry_run"] = True
             settings["dry_run_limit"] = dry_run_limit_from_settings(
                 settings, bridge=True)
@@ -8100,6 +8179,7 @@ class App:
                         "source_id": item["id"], "url": item["url"],
                         "page": item.get("page", ""), "title": video_data.get("title", ""),
                         "account": ctx.get("account", ""),
+                        "caption": _source_caption_for_history(item, video_data),
                         "youtube_id": youtube_video_id, "status": "uploaded",
                     })
                     if not history_saved:
@@ -8333,6 +8413,7 @@ class App:
                     append_history({"source_id": item["id"], "url": item["url"],
                                     "page": item.get("page", ""), "title": video_data["title"],
                                     "account": ctx["account"],
+                                    "caption": _source_caption_for_history(item, video_data),
                                     "youtube_id": result, "status": "uploaded"})
                 send_telegram(settings,
                               f"رُفع فيديو جديد إلى قناتك\n{video_data['title']}\nhttps://youtu.be/{result}",
@@ -8361,6 +8442,13 @@ class App:
                 self._stop.wait(settings["between_videos"])
 
         save_failed_queue(failed_q)
+        _alert_threshold = settings.get("queue_alert_threshold", 200)
+        if _alert_threshold and len(failed_q) > _alert_threshold:
+            self._log(
+                f"⚠️ تنبيه حجم القائمة: {len(failed_q)} عنصراً معلّقاً يتجاوز "
+                f"الحد {_alert_threshold} — راجع قائمة الانتظار أو ارفع الحد "
+                "SETTINGS.QUEUE_ALERT_THRESHOLD (0 للإطفاء)."
+            )
         if up_count:
             collect_video_stats(ctx["yt"], self._log)
         send_cycle_summary(
@@ -9363,6 +9451,7 @@ def build_cli_settings(cfg=None):
         "dry_run": gb("SETTINGS", "DRY_RUN", False),
         "dry_run_limit": gi("SETTINGS", "DRY_RUN_LIMIT", DEFAULT_DRY_RUN_LIMIT),
         "shorts_first": gb("SETTINGS", "SHORTS_FIRST", True),
+        "queue_alert_threshold": _queue_alert_threshold(cfg),
         "content_review_enabled": content_review_enabled,
         "content_review_config_error": content_review_config_error,
         "cutter_root": g("SAFETY", "CUTTER_ROOT", "").strip(),
@@ -9782,6 +9871,318 @@ def gui_main():
     return 0
 
 
+# ════════════════════════════════════════════════════
+# إعادة عنونة المرفوع بعناوين عدّادات/واجهة (4.49.52)
+# ════════════════════════════════════════════════════
+_CAPTION_KEYS = ("caption", "source_caption", "description", "desc",
+                 "source_title", "original_title", "title_hint")
+
+
+def _record_caption(record):
+    """أول تسمية مصدر غير عامة محفوظة في سجل، أو فارغة."""
+    for key in _CAPTION_KEYS:
+        value = str(record.get(key) or "").strip()
+        if value and not is_generic_title(value):
+            return value
+    return ""
+
+
+def find_counter_title_uploads(history_path=None):
+    """يمسح history.jsonl عن مرفوعات بعنوان عام/عدّاد.
+
+    يعيد قائمة dicts: youtube_id, title, url, page, account, caption
+    (من أي حقل تسمية محفوظ في السجل نفسه). أحدث سجل لكل youtube_id
+    يفوز في العنوان والحالة، فإعادة عنونة مسجلة لاحقاً تخرج الفيديو
+    من القائمة؛ لكن سجلاً مكرراً لاحقاً بلا تسمية لا يمحو تسمية
+    سجل سابق للفيديو نفسه.
+    """
+    path = history_path or HISTORY_FILE
+    latest = {}
+    captions = {}
+    try:
+        with open(path, encoding="utf-8") as source:
+            for line in source:
+                try:
+                    record = json.loads(line)
+                except (ValueError, TypeError):
+                    continue
+                if not isinstance(record, dict):
+                    continue
+                youtube_id = str(record.get("youtube_id") or "").strip()
+                if not youtube_id:
+                    continue
+                if str(record.get("status") or "") not in ("uploaded", "retitled"):
+                    continue
+                latest[youtube_id] = record
+                caption = _record_caption(record)
+                if caption:
+                    captions[youtube_id] = caption
+    except OSError:
+        return []
+    found = []
+    for youtube_id, record in latest.items():
+        title = str(record.get("title") or "")
+        if str(record.get("status")) == "retitled":
+            continue
+        if not is_generic_title(title):
+            continue
+        found.append({
+            "youtube_id": youtube_id,
+            "title": title,
+            "url": str(record.get("url") or ""),
+            "page": str(record.get("page") or ""),
+            "account": str(record.get("account") or ""),
+            "caption": captions.get(youtube_id, ""),
+        })
+    return found
+
+
+def _retitle_candidate(item):
+    """عنوان مقترح من التسمية المحفوظة فقط؛ فارغ إن لا تسمية صالحة.
+
+    لا يُخترع عنوان أبداً: بلا تسمية مصدر محفوظة يُتخطى الفيديو.
+    """
+    caption = str(item.get("caption") or "").strip()
+    if not caption:
+        return ""
+    line = pick_caption_line(caption) or caption
+    title = prepare_public_title(line, (item.get("page", ""),))
+    if not title or is_generic_title(title):
+        return ""
+    return normalize_youtube_title(title)
+
+
+def _validated_explicit_title(raw_title, page=""):
+    """عنوان معتمد صراحة بعد نفس تحقق العناوين العامة؛ فارغ إن عام."""
+    title = prepare_public_title(str(raw_title or "").strip(), (page,))
+    if not title or is_generic_title(title):
+        return ""
+    return normalize_youtube_title(title)
+
+
+def _load_retitle_titles_file(path):
+    """يقرأ ملف عناوين معتمدة صراحة: JSON object {youtube_id: title}.
+
+    أي خلل (ملف مفقود، JSON غير صالح، ليس object، عنوان غير نصي أو
+    فارغ أو عام) يرفع ValueError برسالة نظيفة قبل لمس يوتيوب —
+    العناوين التي قدّمها المستخدم ووافق عليها هي ما يجعل الأداة
+    قابلة للتطبيق على المرفوعات القديمة بلا تسمية محفوظة.
+    """
+    try:
+        with open(path, encoding="utf-8") as source:
+            data = json.load(source)
+    except OSError as error:
+        raise ValueError(
+            f"تعذر قراءة ملف العناوين المعتمدة: {error.strerror or error}"
+        ) from None
+    except (ValueError, UnicodeError) as error:
+        raise ValueError(
+            f"ملف العناوين المعتمدة ليس JSON صالحاً: {error}"
+        ) from None
+    if not isinstance(data, dict):
+        raise ValueError(
+            "ملف العناوين المعتمدة يجب أن يكون JSON object بصيغة "
+            '{"youtube_id": "العنوان"} لا قائمة أو قيمة مفردة.'
+        )
+    titles = {}
+    for youtube_id, raw_title in data.items():
+        video_id = str(youtube_id or "").strip()
+        if not video_id or not isinstance(raw_title, str) \
+                or not raw_title.strip():
+            raise ValueError(
+                "ملف العناوين المعتمدة يحتوي مدخلاً غير صالح "
+                f"({youtube_id!r}): العنوان يجب أن يكون نصاً غير فارغ."
+            )
+        if not _validated_explicit_title(raw_title):
+            raise ValueError(
+                f"العنوان المعتمد للفيديو {video_id} عام/عدّاد "
+                f"({raw_title.strip()!r})؛ لن يُطبَّق شيء. "
+                "اكتب عنواناً حقيقياً أو احذف المدخل."
+            )
+        titles[video_id] = raw_title.strip()
+    return titles
+
+
+def run_retitle_counter_titles(apply=False, youtube=None, input_fn=input,
+                               print_fn=print, history_path=None,
+                               titles_file=None):
+    """قائمة دقيقة بالمرفوع بعناوين عدّادات؛ التطبيق بتأكيد صريح فقط.
+
+    الافتراضي محاكاة عرض فقط. --apply وحده لا يكفي: يلزم تأكيد تفاعلي
+    بكتابة «نعم» بعد عرض القائمة والعناوين المقترحة ومصدر كل عنوان.
+    العنوان الجديد من تسمية المصدر المحفوظة، أو من عنوان معتمد
+    صراحة في ملف --retitle-titles-file (يمر بنفس التحقق)؛ بلا أيٍّ
+    منهما يُتخطى مع السبب ولا يُخترع عنوان أبداً.
+
+    قبل أي تحديث يُجلب العنوان الحالي من يوتيوب: إن لم يكن عاماً
+    يُتخطى الفيديو فلا يُستبدل عنوان جيد أبداً. لكل حساب عميله.
+    رمز الخروج صفر فقط إن نجح كل قابل للتطبيق (أو محاكاة/لا شيء)؛
+    أي فشل أو تخطٍّ لعنوان حالي جيد أو تعذر تسجيل يجعله غير صفر.
+    """
+    explicit_titles = {}
+    if titles_file:
+        try:
+            explicit_titles = _load_retitle_titles_file(titles_file)
+        except ValueError as error:
+            print_fn(f"خطأ: {error}")
+            return 2
+    items = find_counter_title_uploads(history_path)
+    if not items:
+        print_fn("لا فيديوهات مرفوعة بعناوين عدّادات/واجهة في السجل.")
+        return 0
+    plan = []
+    for item in items:
+        raw_explicit = explicit_titles.get(item["youtube_id"])
+        if raw_explicit is not None:
+            candidate = _validated_explicit_title(
+                raw_explicit, item.get("page", ""))
+            if not candidate:
+                print_fn(
+                    f"خطأ: العنوان المعتمد للفيديو {item['youtube_id']} "
+                    "صار عاماً بعد تجريد إشارات المصدر؛ لن يُطبَّق شيء.")
+                return 2
+            origin = "عنوان معتمد صراحة من ملف العناوين"
+        else:
+            candidate = _retitle_candidate(item)
+            origin = "من تسمية المصدر المحفوظة" if candidate else ""
+        plan.append((item, candidate, origin))
+        account = f" | الحساب: {item['account']}" if item["account"] else ""
+        print_fn(f"- {item['youtube_id']} | الحالي: {item['title']!r} | "
+                 f"المصدر: {item['url'] or '—'}{account} | "
+                 + (f"المقترح ({origin}): {candidate}" if candidate
+                    else "يُتخطى: لا تسمية مصدر محفوظة ولا عنوان معتمد"))
+    unmatched = sorted(set(explicit_titles)
+                       - {item["youtube_id"] for item in items})
+    if unmatched:
+        print_fn("تحذير: عناوين معتمدة لمعرفات غير موجودة في قائمة "
+                 f"العدّادات (لن تُطبَّق): {', '.join(unmatched)}")
+    actionable = [(item, c, origin) for item, c, origin in plan if c]
+    if not apply:
+        print_fn(f"محاكاة فقط: {len(actionable)} قابلاً لإعادة العنونة من "
+                 f"{len(items)}. أعد التشغيل مع --apply للتطبيق.")
+        return 0
+    if not actionable:
+        print_fn("لا شيء قابلاً للتطبيق.")
+        return 0
+    try:
+        answer = input_fn(
+            f"سيُعاد عنونة {len(actionable)} فيديو على يوتيوب فعلياً. "
+            "اكتب «نعم» للتأكيد: ")
+    except (EOFError, KeyboardInterrupt):
+        print_fn("أُلغي — لم يُغيَّر شيء.")
+        return 0
+    if str(answer or "").strip() != "نعم":
+        print_fn("أُلغي — لم يُغيَّر شيء.")
+        return 0
+
+    clients = {}
+    default_account = None
+
+    def client_for(account):
+        """عميل يوتيوب لحساب العنصر، مخزّناً لكل حساب.
+
+        الحقن للاختبار: youtube قد يكون عميلاً واحداً، أو dict
+        {account: client}، أو callable(account) يعيد عميلاً أو
+        (client, error). بلا حقن يُبنى عميل حقيقي لكل حساب.
+        """
+        nonlocal default_account
+        key = str(account or "").strip()
+        if not key and youtube is None:
+            if default_account is None:
+                settings = build_cli_settings(_reload_config_fresh())
+                default_account = str(settings.get("account") or "")
+            key = default_account
+        if key in clients:
+            return clients[key]
+        if isinstance(youtube, dict):
+            client = youtube.get(key) or youtube.get("")
+            result = (client, "" if client else
+                      f"لا عميل يوتيوب للحساب {key or 'الافتراضي'}")
+        elif callable(youtube):
+            produced = youtube(key)
+            if isinstance(produced, tuple):
+                client = produced[0] if produced else None
+                error = str(produced[1]) if len(produced) > 1 else ""
+                result = (client, error)
+            else:
+                result = (produced, "" if produced else
+                          f"لا عميل يوتيوب للحساب {key or 'الافتراضي'}")
+        elif youtube is not None:
+            result = (youtube, "")
+        else:
+            result = get_youtube(key, allow_interactive=False)
+        clients[key] = result
+        return result
+
+    done = failed = skipped_good = unrecorded = 0
+    for item, candidate, origin in actionable:
+        try:
+            client, error = client_for(item.get("account", ""))
+            if not client:
+                raise RuntimeError(error or "تعذر ربط يوتيوب")
+            current = client.videos().list(
+                part="snippet", id=item["youtube_id"]).execute()
+            found_items = current.get("items") \
+                if isinstance(current, dict) else None
+            if not found_items:
+                failed += 1
+                print_fn(f"فشل {item['youtube_id']}: لم يُعثر على الفيديو "
+                         "على يوتيوب (قائمة النتائج فارغة)؛ لم يُغيَّر شيء.")
+                continue
+            snippet = found_items[0].get("snippet") or {}
+            current_title = str(snippet.get("title") or "")
+            if not is_generic_title(current_title):
+                skipped_good += 1
+                print_fn(f"تُخطي {item['youtube_id']}: عنوانه الحالي على "
+                         f"يوتيوب جيد أصلاً ({current_title!r})؛ "
+                         "لن يُستبدل عنوان جيد.")
+                continue
+            # حقول snippet القابلة للكتابة فقط؛ لا صور مصغّرة ولا
+            # حقول للقراءة فقط تُعاد إلى يوتيوب.
+            new_snippet = {"title": candidate}
+            for field in ("description", "tags", "categoryId",
+                          "defaultLanguage", "defaultAudioLanguage"):
+                if field in snippet and snippet[field] not in (None, ""):
+                    value = snippet[field]
+                    new_snippet[field] = list(value) \
+                        if isinstance(value, list) else value
+            client.videos().update(
+                part="snippet",
+                body={"id": item["youtube_id"], "snippet": new_snippet},
+            ).execute()
+        except Exception as error:
+            failed += 1
+            print_fn(f"فشل {item['youtube_id']}: "
+                     f"{redact_sensitive_text(str(error))}")
+            continue
+        try:
+            saved = append_history({
+                "source_id": "", "url": item["url"], "page": item["page"],
+                "title": candidate, "account": item["account"],
+                "caption": item.get("caption", ""),
+                "youtube_id": item["youtube_id"], "status": "retitled",
+                "previous_title": item["title"],
+                "title_origin": origin,
+            })
+        except Exception:
+            saved = False
+        if not saved:
+            unrecorded += 1
+            print_fn(f"تحذير {item['youtube_id']}: غُيّر العنوان على يوتيوب "
+                     f"إلى {candidate!r} لكن تعذر تسجيل ذلك في "
+                     "history.jsonl؛ تحقق يدوياً قبل أي إعادة تشغيل.")
+            continue
+        done += 1
+        print_fn(f"أُعيدت عنونة {item['youtube_id']} ← {candidate}")
+    print_fn(f"اكتمل: أُعيدت عنونة {done} من {len(actionable)}"
+             + (f"، فشل {failed}" if failed else "")
+             + (f"، تُخطي لعنوان حالي جيد {skipped_good}"
+                if skipped_good else "")
+             + (f"، غُيّر ولم يُسجَّل {unrecorded}" if unrecorded else "")
+             + ".")
+    return 0 if not (failed or skipped_good or unrecorded) else 1
+
+
 def main(argv=None):
     # طرفية Windows افتراضياً cp1252: أعد التهيئة قبل أن يطبع argparse
     # --version/--help (العربية و"→" تُسقطان التطبيق بـ UnicodeEncodeError).
@@ -9820,6 +10221,19 @@ def main(argv=None):
               "BRIDGE.ENABLED وBRIDGE.AUTOSTART مفعّلين معاً، وإلا يخرج بهدوء"),
     )
     parser.add_argument(
+        "--retitle-counter-titles", action="store_true",
+        help="عرض المرفوع بعناوين عدّادات/واجهة من السجل (محاكاة افتراضياً)",
+    )
+    parser.add_argument(
+        "--apply", action="store_true",
+        help="مع --retitle-counter-titles: تطبيق فعلي بعد تأكيد تفاعلي",
+    )
+    parser.add_argument(
+        "--retitle-titles-file", default=None, metavar="PATH",
+        help=("مع --retitle-counter-titles: ملف JSON بعناوين معتمدة صراحة "
+              '{"youtube_id": "العنوان"} للمرفوعات بلا تسمية محفوظة'),
+    )
+    parser.add_argument(
         "--repair-state",
         action="store_true",
         help="عزل ملفات الحالة التالفة (نسخة .corrupt-*) حتى تعمل الواجهة من جديد",
@@ -9827,12 +10241,23 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.bridge_autostart and (args.bridge or args.bridge_autostart_run
                                   or args.cli or args.once or args.dry_run
-                                  or args.preflight or args.repair_state):
+                                  or args.preflight or args.repair_state
+                                  or args.retitle_counter_titles):
         parser.error("--bridge-autostart cannot be combined with other modes")
     if args.bridge_autostart_run and (args.bridge or args.cli or args.once
                                       or args.dry_run or args.preflight
-                                      or args.repair_state):
+                                      or args.repair_state
+                                      or args.retitle_counter_titles):
         parser.error("--bridge-autostart-run cannot be combined with other modes")
+    if args.apply and not args.retitle_counter_titles:
+        parser.error("--apply requires --retitle-counter-titles")
+    if args.retitle_titles_file and not args.retitle_counter_titles:
+        parser.error("--retitle-titles-file requires --retitle-counter-titles")
+    if args.retitle_counter_titles and (args.cli or args.once or args.preflight
+                                        or args.bridge or args.repair_state
+                                        or args.bridge_autostart
+                                        or args.bridge_autostart_run):
+        parser.error("--retitle-counter-titles cannot be combined with other modes")
     if args.dry_run_limit is not None and not args.dry_run:
         parser.error("--dry-run-limit requires --dry-run")
     if args.dry_run_limit is not None and args.dry_run_limit < 0:
@@ -9845,6 +10270,9 @@ def main(argv=None):
         parser.error("--preflight cannot be combined with --cli, --once, or --dry-run")
     if (args.dry_run or args.once) and not args.cli:
         parser.error("--dry-run and --once require --cli")
+    if args.retitle_counter_titles:
+        return run_retitle_counter_titles(
+            apply=args.apply, titles_file=args.retitle_titles_file)
     if args.bridge_autostart:
         return run_bridge_autostart_cli(args.bridge_autostart)
     if args.repair_state:

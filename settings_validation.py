@@ -72,6 +72,7 @@ INTEGER_RANGES = {
     ("STUDIO", "MAX_DURATION"): (0, 43200),
     ("BRIDGE", "PORT"): (1024, 65535),
     ("SETTINGS", "DRY_RUN_LIMIT"): (0, 1000),  # 0 = بلا حد في CLI الصريح؛ الجسر يفرض حداً دائماً
+    ("SETTINGS", "QUEUE_ALERT_THRESHOLD"): (0, 100000),  # 0 = إطفاء تنبيه حجم القائمة
 }
 
 # معرّفات تصنيفات YouTube المقبولة؛ أي رقم آخر يُرفض بـ400 invalidCategory.

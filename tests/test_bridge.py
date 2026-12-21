@@ -288,7 +288,7 @@ def test_main_dry_run_action_forces_dry_run(monkeypatch):
     """إجراء الجسر في التطبيق يفرض DRY_RUN ويبقي بوابة الحقوق كما هي."""
     captured = {}
 
-    monkeypatch.setattr(app, "build_cli_settings", lambda: {
+    monkeypatch.setattr(app, "build_cli_settings", lambda cfg=None: {
         "dry_run": False,
         "review_before_upload": True,
         "rights_gate_mode": "strict",
