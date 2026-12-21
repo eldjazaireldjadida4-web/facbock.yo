@@ -1,6 +1,6 @@
 """
 ╔══════════════════════════════════════════════════════════════╗
-║   FB → YouTube Uploader  v4.49.48 PRO — Reliable Core      ║
+║   FB → YouTube Uploader  v4.49.49 PRO — Reliable Core      ║
 ║   سجل رفع آمن • سحب أوضح • إعدادات اعتماديات موحّدة         ║
 ╚══════════════════════════════════════════════════════════════╝
 """
@@ -1728,6 +1728,24 @@ def _bridge_preflight_payload():
     }
 
 
+def _make_console_logger(cli_logger):
+    """سجلّ دورة يكتب في automation.log دائماً ويطبع إن أمكن.
+
+    عملية خلفية بلا stdout صالح (خدمة/مهمة مجدولة/جسر) تجعل print
+    يرفع OSError؛ يجب ألا يقتل ذلك عامل الدورة بصمت (حدث فعلياً في
+    محاكاة الجسر 2026-12-20). الكتابة في الملف هي الأساس.
+    """
+    def log(msg, replace_last=False):
+        msg = redact_sensitive_text(msg)
+        stamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        try:
+            print(f"[{stamp}] {msg}", flush=True)
+        except (OSError, ValueError):
+            pass
+        cli_logger.info("%s", msg)
+    return log
+
+
 def _bridge_dry_run_action(is_busy_cb=None):
     """يبدأ دورة محاكاة واحدة قسرية؛ يعيد (حالة HTTP، حمولة).
 
@@ -1776,13 +1794,7 @@ def _bridge_dry_run_action(is_busy_cb=None):
             shim._run_review_count = 0
             cli_logger = _configure_cli_logger()
 
-            def bridge_log(msg, replace_last=False):
-                msg = redact_sensitive_text(msg)
-                stamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-                print(f"[{stamp}] {msg}", flush=True)
-                cli_logger.info("%s", msg)
-
-            shim._log = bridge_log
+            shim._log = _make_console_logger(cli_logger)
             App._worker(shim, pages, settings, watch_mode=False)
         except Exception:
             logging.exception("فشلت دورة محاكاة الجسر")
@@ -9162,12 +9174,7 @@ def run_cli(dry_run=False, once=False, preflight_only=False):
     shim.stats = load_stats()
     cli_logger = _configure_cli_logger()
 
-    def cli_log(msg, replace_last=False):
-        msg = redact_sensitive_text(msg)
-        stamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        print(f"[{stamp}] {msg}", flush=True)
-        cli_logger.info("%s", msg)
-    shim._log = cli_log
+    shim._log = _make_console_logger(cli_logger)
 
     if settings.get("content_review_config_error") and not settings.get("dry_run"):
         print("قيمة SAFETY.ENABLED غير صالحة؛ استخدم true أو false قبل تشغيل الرفع.")

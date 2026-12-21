@@ -488,3 +488,41 @@ def test_dry_run_busy_does_not_start_cooldown(tmp_path):
         assert status == 202
     finally:
         srv.stop()
+
+
+def test_console_logger_survives_broken_stdout(monkeypatch):
+    """عملية خلفية بلا stdout صالح: print يفشل ولا يقتل عامل الدورة.
+
+    إعادة إنتاج عيب محاكاة الجسر 2026-12-20: العملية الخلفية بلا
+    مخرجات صالحة ماتت بصمت عند أول سطر سجل. الكتابة في
+    automation.log يجب أن تتم رغم فشل الطباعة.
+    """
+    import builtins
+
+    recorded = []
+
+    class FakeLogger:
+        def info(self, fmt, msg):
+            recorded.append(msg)
+
+    def broken_print(*args, **kwargs):
+        raise OSError("invalid stdout handle")
+
+    monkeypatch.setattr(builtins, "print", broken_print)
+    log = app._make_console_logger(FakeLogger())
+    log("متصل بـ YouTube API")  # لا استثناء
+    assert recorded == ["متصل بـ YouTube API"]
+
+
+def test_console_logger_still_prints_and_redacts(capsys):
+    recorded = []
+
+    class FakeLogger:
+        def info(self, fmt, msg):
+            recorded.append(msg)
+
+    log = app._make_console_logger(FakeLogger())
+    log("رسالة عادية")
+    out = capsys.readouterr().out
+    assert "رسالة عادية" in out
+    assert recorded == ["رسالة عادية"]
