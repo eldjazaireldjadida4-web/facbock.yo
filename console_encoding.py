@@ -51,7 +51,15 @@ def read_confirmation(prompt: str) -> str:
         pass
     stream = getattr(sys.stdin, "buffer", None)
     if stream is not None:
-        raw = stream.readline()
+        try:
+            # Bounded read: a confirmation is a few bytes; an endless
+            # piped line must not be swallowed whole into memory. An
+            # over-long line simply will not match and cancels.
+            raw = stream.readline(4096)
+        except (OSError, ValueError) as error:
+            # Closed stdin (headless/frozen) is a clean cancel, not a
+            # traceback: callers already handle EOFError.
+            raise EOFError from error
         if not raw:
             raise EOFError
         for encoding in ("utf-8-sig", "cp1256"):
@@ -60,4 +68,7 @@ def read_confirmation(prompt: str) -> str:
             except UnicodeDecodeError:
                 continue
         return raw.decode("utf-8", "replace").strip()
-    return input("").strip()
+    try:
+        return input("").strip()
+    except (OSError, ValueError) as error:
+        raise EOFError from error

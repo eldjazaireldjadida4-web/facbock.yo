@@ -1,6 +1,6 @@
 """
 ╔══════════════════════════════════════════════════════════════╗
-║   FB → YouTube Uploader  v4.49.54 PRO — Reliable Core      ║
+║   FB → YouTube Uploader  v4.49.55 PRO — Reliable Core      ║
 ║   سجل رفع آمن • سحب أوضح • إعدادات اعتماديات موحّدة         ║
 ╚══════════════════════════════════════════════════════════════╝
 """
@@ -10005,13 +10005,203 @@ def _load_retitle_titles_file(path):
 
 _read_confirmation = read_confirmation
 
+# علامات فحص الوجود على يوتيوب في محاكاة إعادة العنونة (قراءة فقط).
+_YOUTUBE_MARK_COUNTER = "موجود بعنوان عدّاد"
+_YOUTUBE_MARK_MISSING = "محذوف أو غير موجود"
+_YOUTUBE_MARK_GOOD = "عنوانه الحالي جيد"
+_YOUTUBE_MARK_UNKNOWN = "غير مؤكد"
+
+
+def _retitle_client_resolver(youtube):
+    """يعيد دالة client_for(account) -> (client, error) مخزّنة لكل حساب.
+
+    الحقن للاختبار: youtube قد يكون عميلاً واحداً، أو dict
+    {account: client}، أو callable(account) يعيد عميلاً أو
+    (client, error). بلا حقن يُبنى عميل حقيقي لكل حساب بلا تفاعل
+    (allow_interactive=False) فلا يفتح متصفح تفويض أبداً.
+    """
+    clients = {}
+    state = {"default_account": None}
+
+    def client_for(account):
+        key = str(account or "").strip()
+        if not key and youtube is None:
+            if state["default_account"] is None:
+                settings = build_cli_settings(_reload_config_fresh())
+                state["default_account"] = str(
+                    settings.get("account") or "")
+            key = state["default_account"]
+        if key in clients:
+            return clients[key]
+        if isinstance(youtube, dict):
+            client = youtube.get(key) or youtube.get("")
+            result = (client, "" if client else
+                      f"لا عميل يوتيوب للحساب {key or 'الافتراضي'}")
+        elif callable(youtube):
+            produced = youtube(key)
+            if isinstance(produced, tuple):
+                client = produced[0] if produced else None
+                error = str(produced[1]) if len(produced) > 1 else ""
+                result = (client, error)
+            else:
+                result = (produced, "" if produced else
+                          f"لا عميل يوتيوب للحساب {key or 'الافتراضي'}")
+        elif youtube is not None:
+            result = (youtube, "")
+        else:
+            result = get_youtube(key, allow_interactive=False)
+        clients[key] = result
+        return result
+
+    return client_for
+
+
+def _check_counter_titles_on_youtube(items, youtube, print_fn):
+    """فحص وجود قراءةً فقط: videos.list بدفعات 50 لكل حساب.
+
+    يعيد {youtube_id: علامة}. أي تعذر (لا تفويض، خطأ شبكة/حصة)
+    يجعل عناصر ذلك الحساب «غير مؤكد» مع ملاحظة عربية واضحة، ولا
+    يُسقط القائمة أبداً — المحاكاة تبقى مفيدة من السجل وحده.
+    لا تحديث ولا حذف: list فقط.
+    """
+    marks = {}
+    client_for = _retitle_client_resolver(youtube)
+    by_account = {}
+    for item in items:
+        by_account.setdefault(
+            str(item.get("account") or "").strip(), []).append(item)
+    for account, account_items in by_account.items():
+        try:
+            client, error = client_for(account)
+        except Exception as exc:  # بناء العميل نفسه قد يفشل
+            client, error = None, str(exc)
+        if not client:
+            for item in account_items:
+                marks[item["youtube_id"]] = _YOUTUBE_MARK_UNKNOWN
+            print_fn(
+                "ملاحظة: تعذر فحص الوجود على يوتيوب"
+                + (f" للحساب {account}" if account else "")
+                + f" ({redact_sensitive_text(str(error or 'لا تفويض'))})؛"
+                " القائمة من السجل فقط لهذه العناصر.")
+            continue
+        ids = [item["youtube_id"] for item in account_items]
+        for start in range(0, len(ids), 50):
+            chunk = ids[start:start + 50]
+            try:
+                response = client.videos().list(
+                    part="snippet", id=",".join(chunk)).execute()
+                found = {}
+                if isinstance(response, dict):
+                    for entry in response.get("items") or []:
+                        if isinstance(entry, dict) and entry.get("id"):
+                            snippet = entry.get("snippet") or {}
+                            found[str(entry["id"])] = str(
+                                snippet.get("title") or "")
+            except Exception as exc:
+                for video_id in chunk:
+                    marks[video_id] = _YOUTUBE_MARK_UNKNOWN
+                print_fn(
+                    "ملاحظة: تعذر فحص الوجود على يوتيوب"
+                    + (f" للحساب {account}" if account else "")
+                    + f" ({redact_sensitive_text(str(exc))})؛"
+                    " القائمة من السجل فقط لهذه العناصر.")
+                continue
+            for video_id in chunk:
+                if video_id not in found:
+                    marks[video_id] = _YOUTUBE_MARK_MISSING
+                elif is_generic_title(found[video_id]):
+                    marks[video_id] = _YOUTUBE_MARK_COUNTER
+                else:
+                    marks[video_id] = _YOUTUBE_MARK_GOOD
+    return marks
+
+
+def run_history_report(print_fn=print, history_path=None):
+    """تقرير نظافة السجل: قراءة فقط، بلا أي تعديل على history.jsonl.
+
+    أعداد حسب الحالة، مرفوعات بعناوين عدّادات ما تزال في السجل،
+    تكرارات youtube_id، وأقدم/أحدث طابع زمني. سطور تالفة تُعدّ
+    ولا تُسقط التقرير.
+    """
+    path = history_path or HISTORY_FILE
+    if not os.path.exists(path):
+        print_fn(f"لا ملف سجل بعد ({path})؛ لا شيء للإبلاغ عنه.")
+        return 0
+    total = malformed = 0
+    status_counts = {}
+    id_counts = {}
+    oldest = newest = None  # (datetime naive UTC, النص الأصلي)
+    try:
+        with open(path, encoding="utf-8") as source:
+            lines = source.readlines()
+    except OSError as error:
+        print_fn(f"خطأ: تعذر قراءة السجل: {error.strerror or error}")
+        return 2
+    for line in lines:
+        if not line.strip():
+            continue
+        total += 1
+        try:
+            record = json.loads(line)
+        except (ValueError, TypeError):
+            malformed += 1
+            continue
+        if not isinstance(record, dict):
+            malformed += 1
+            continue
+        status = str(record.get("status") or "").strip() or "(بلا حالة)"
+        status_counts[status] = status_counts.get(status, 0) + 1
+        youtube_id = str(record.get("youtube_id") or "").strip()
+        if youtube_id:
+            id_counts[youtube_id] = id_counts.get(youtube_id, 0) + 1
+        raw_ts = str(record.get("ts") or "").strip()
+        if raw_ts:
+            try:
+                parsed = datetime.fromisoformat(
+                    raw_ts.replace("Z", "+00:00"))
+            except ValueError:
+                parsed = None
+            if parsed is not None:
+                if parsed.tzinfo is not None:
+                    parsed = parsed.astimezone(
+                        timezone.utc).replace(tzinfo=None)
+                if oldest is None or parsed < oldest[0]:
+                    oldest = (parsed, raw_ts)
+                if newest is None or parsed > newest[0]:
+                    newest = (parsed, raw_ts)
+    counter = len(find_counter_title_uploads(path))
+    duplicates = {vid: count for vid, count in id_counts.items()
+                  if count > 1}
+    extra = sum(count - 1 for count in duplicates.values())
+    print_fn(f"تقرير السجل ({path}) — قراءة فقط:")
+    print_fn(f"- إجمالي السطور: {total}"
+             + (f" (منها {malformed} تالفة)" if malformed else ""))
+    for status in sorted(status_counts):
+        print_fn(f"- الحالة {status}: {status_counts[status]}")
+    print_fn(f"- مرفوعات بعناوين عدّادات/واجهة ما تزال في السجل: {counter}")
+    print_fn(f"- معرفات يوتيوب مكررة: {len(duplicates)}"
+             f" ({extra} سجلاً زائداً)")
+    if duplicates:
+        shown = sorted(duplicates)[:10]
+        print_fn("  أمثلة: " + "، ".join(
+            f"{vid}×{duplicates[vid]}" for vid in shown)
+            + ("…" if len(duplicates) > len(shown) else ""))
+    print_fn(f"- أقدم سجل: {oldest[1] if oldest else '—'}")
+    print_fn(f"- أحدث سجل: {newest[1] if newest else '—'}")
+    return 0
+
 
 def run_retitle_counter_titles(apply=False, youtube=None, input_fn=None,
                                print_fn=print, history_path=None,
-                               titles_file=None):
+                               titles_file=None, youtube_check=True):
     """قائمة دقيقة بالمرفوع بعناوين عدّادات؛ التطبيق بتأكيد صريح فقط.
 
-    الافتراضي محاكاة عرض فقط. --apply وحده لا يكفي: يلزم تأكيد تفاعلي
+    الافتراضي محاكاة عرض فقط. في المحاكاة يُفحص الوجود على يوتيوب
+    قراءةً فقط (videos.list بدفعات 50) إن توفر التفويض، فيُعلَّم كل
+    عنصر: موجود بعنوان عدّاد/محذوف أو غير موجود/عنوانه الحالي جيد،
+    مع أعداد ملخصة؛ --no-youtube-check يتخطى الفحص، وتعذّر التفويض
+    يتراجع بملاحظة عربية ولا يُسقط القائمة. --apply وحده لا يكفي:
+    يلزم تأكيد تفاعلي
     بكتابة «نعم» بعد عرض القائمة والعناوين المقترحة ومصدر كل عنوان.
     العنوان الجديد من تسمية المصدر المحفوظة، أو من عنوان معتمد
     صراحة في ملف --retitle-titles-file (يمر بنفس التحقق)؛ بلا أيٍّ
@@ -10049,11 +10239,17 @@ def run_retitle_counter_titles(apply=False, youtube=None, input_fn=None,
             candidate = _retitle_candidate(item)
             origin = "من تسمية المصدر المحفوظة" if candidate else ""
         plan.append((item, candidate, origin))
+    marks = {}
+    if not apply and youtube_check:
+        marks = _check_counter_titles_on_youtube(items, youtube, print_fn)
+    for item, candidate, origin in plan:
         account = f" | الحساب: {item['account']}" if item["account"] else ""
+        mark = marks.get(item["youtube_id"])
         print_fn(f"- {item['youtube_id']} | الحالي: {item['title']!r} | "
                  f"المصدر: {item['url'] or '—'}{account} | "
                  + (f"المقترح ({origin}): {candidate}" if candidate
-                    else "يُتخطى: لا تسمية مصدر محفوظة ولا عنوان معتمد"))
+                    else "يُتخطى: لا تسمية مصدر محفوظة ولا عنوان معتمد")
+                 + (f" | يوتيوب: {mark}" if mark else ""))
     unmatched = sorted(set(explicit_titles)
                        - {item["youtube_id"] for item in items})
     if unmatched:
@@ -10061,8 +10257,22 @@ def run_retitle_counter_titles(apply=False, youtube=None, input_fn=None,
                  f"العدّادات (لن تُطبَّق): {', '.join(unmatched)}")
     actionable = [(item, c, origin) for item, c, origin in plan if c]
     if not apply:
+        summary = ""
+        if marks:
+            counts = {mark: list(marks.values()).count(mark) for mark in (
+                _YOUTUBE_MARK_COUNTER, _YOUTUBE_MARK_MISSING,
+                _YOUTUBE_MARK_GOOD, _YOUTUBE_MARK_UNKNOWN)}
+            summary = (" فحص يوتيوب: "
+                       f"{counts[_YOUTUBE_MARK_COUNTER]} موجود بعنوان عدّاد، "
+                       f"{counts[_YOUTUBE_MARK_MISSING]} محذوف أو غير موجود، "
+                       f"{counts[_YOUTUBE_MARK_GOOD]} عنوانه الحالي جيد"
+                       + (f"، {counts[_YOUTUBE_MARK_UNKNOWN]} غير مؤكد"
+                          if counts[_YOUTUBE_MARK_UNKNOWN] else "")
+                       + ".")
+        elif not youtube_check:
+            summary = " (بلا فحص يوتيوب)."
         print_fn(f"محاكاة فقط: {len(actionable)} قابلاً لإعادة العنونة من "
-                 f"{len(items)}. أعد التشغيل مع --apply للتطبيق.")
+                 f"{len(items)}.{summary} أعد التشغيل مع --apply للتطبيق.")
         return 0
     if not actionable:
         print_fn("لا شيء قابلاً للتطبيق.")
@@ -10078,44 +10288,7 @@ def run_retitle_counter_titles(apply=False, youtube=None, input_fn=None,
         print_fn("أُلغي — لم يُغيَّر شيء.")
         return 0
 
-    clients = {}
-    default_account = None
-
-    def client_for(account):
-        """عميل يوتيوب لحساب العنصر، مخزّناً لكل حساب.
-
-        الحقن للاختبار: youtube قد يكون عميلاً واحداً، أو dict
-        {account: client}، أو callable(account) يعيد عميلاً أو
-        (client, error). بلا حقن يُبنى عميل حقيقي لكل حساب.
-        """
-        nonlocal default_account
-        key = str(account or "").strip()
-        if not key and youtube is None:
-            if default_account is None:
-                settings = build_cli_settings(_reload_config_fresh())
-                default_account = str(settings.get("account") or "")
-            key = default_account
-        if key in clients:
-            return clients[key]
-        if isinstance(youtube, dict):
-            client = youtube.get(key) or youtube.get("")
-            result = (client, "" if client else
-                      f"لا عميل يوتيوب للحساب {key or 'الافتراضي'}")
-        elif callable(youtube):
-            produced = youtube(key)
-            if isinstance(produced, tuple):
-                client = produced[0] if produced else None
-                error = str(produced[1]) if len(produced) > 1 else ""
-                result = (client, error)
-            else:
-                result = (produced, "" if produced else
-                          f"لا عميل يوتيوب للحساب {key or 'الافتراضي'}")
-        elif youtube is not None:
-            result = (youtube, "")
-        else:
-            result = get_youtube(key, allow_interactive=False)
-        clients[key] = result
-        return result
+    client_for = _retitle_client_resolver(youtube)
 
     done = failed = skipped_good = unrecorded = 0
     for item, candidate, origin in actionable:
@@ -10237,6 +10410,16 @@ def main(argv=None):
               '{"youtube_id": "العنوان"} للمرفوعات بلا تسمية محفوظة'),
     )
     parser.add_argument(
+        "--no-youtube-check", action="store_true",
+        help=("مع محاكاة --retitle-counter-titles: تخطي فحص الوجود "
+              "القراءة-فقط على يوتيوب والاكتفاء بقائمة السجل"),
+    )
+    parser.add_argument(
+        "--history-report", action="store_true",
+        help=("تقرير نظافة السجل قراءةً فقط: أعداد حسب الحالة، "
+              "عناوين عدّادات متبقية، تكرارات، أقدم/أحدث سجل"),
+    )
+    parser.add_argument(
         "--repair-state",
         action="store_true",
         help="عزل ملفات الحالة التالفة (نسخة .corrupt-*) حتى تعمل الواجهة من جديد",
@@ -10256,10 +10439,22 @@ def main(argv=None):
         parser.error("--apply requires --retitle-counter-titles")
     if args.retitle_titles_file and not args.retitle_counter_titles:
         parser.error("--retitle-titles-file requires --retitle-counter-titles")
+    if args.no_youtube_check and not args.retitle_counter_titles:
+        parser.error("--no-youtube-check requires --retitle-counter-titles")
+    if args.no_youtube_check and args.apply:
+        parser.error("--no-youtube-check is for the dry-run listing; "
+                     "--apply always checks the current title")
+    if args.history_report and (
+            args.cli or args.once or args.dry_run or args.preflight
+            or args.bridge or args.bridge_autostart
+            or args.bridge_autostart_run or args.repair_state
+            or args.retitle_counter_titles):
+        parser.error("--history-report cannot be combined with other modes")
     if args.retitle_counter_titles and (args.cli or args.once or args.preflight
                                         or args.bridge or args.repair_state
                                         or args.bridge_autostart
-                                        or args.bridge_autostart_run):
+                                        or args.bridge_autostart_run
+                                        or args.history_report):
         parser.error("--retitle-counter-titles cannot be combined with other modes")
     if args.dry_run_limit is not None and not args.dry_run:
         parser.error("--dry-run-limit requires --dry-run")
@@ -10275,7 +10470,10 @@ def main(argv=None):
         parser.error("--dry-run and --once require --cli")
     if args.retitle_counter_titles:
         return run_retitle_counter_titles(
-            apply=args.apply, titles_file=args.retitle_titles_file)
+            apply=args.apply, titles_file=args.retitle_titles_file,
+            youtube_check=not args.no_youtube_check)
+    if args.history_report:
+        return run_history_report()
     if args.bridge_autostart:
         return run_bridge_autostart_cli(args.bridge_autostart)
     if args.repair_state:
