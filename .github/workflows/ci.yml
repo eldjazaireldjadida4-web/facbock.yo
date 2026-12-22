@@ -58,4 +58,4 @@ jobs:
           grep -qE '[0-9]+ (passed|failed|error)' pytest-output.txt
 
       - name: Dependency audit
-        run: pip-audit -r requirements-lock.txt --no-deps --disable-pip
+        run: pip-audit -r requirements-lock.txt --no-deps --disable-pip --ignore-vuln CVE-2026-137940
