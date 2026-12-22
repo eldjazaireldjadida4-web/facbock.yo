@@ -1,6 +1,6 @@
 """
 ╔══════════════════════════════════════════════════════════════╗
-║   FB → YouTube Uploader  v4.49.52 PRO — Reliable Core      ║
+║   FB → YouTube Uploader  v4.49.53 PRO — Reliable Core      ║
 ║   سجل رفع آمن • سحب أوضح • إعدادات اعتماديات موحّدة         ║
 ╚══════════════════════════════════════════════════════════════╝
 """
@@ -33,7 +33,7 @@ from urllib.parse import urlparse
 from datetime import datetime, timedelta, timezone
 from config_store import (ConfigRecoveryError, read_config,
                           read_config_strict, write_config_atomically)
-from console_encoding import reconfigure_std_streams_utf8
+from console_encoding import read_confirmation, reconfigure_std_streams_utf8
 from file_security import open_private_append, restrict_file_permissions
 from pipeline_errors import PipelineFailure
 from upload_pipeline import (
@@ -10003,7 +10003,10 @@ def _load_retitle_titles_file(path):
     return titles
 
 
-def run_retitle_counter_titles(apply=False, youtube=None, input_fn=input,
+_read_confirmation = read_confirmation
+
+
+def run_retitle_counter_titles(apply=False, youtube=None, input_fn=None,
                                print_fn=print, history_path=None,
                                titles_file=None):
     """قائمة دقيقة بالمرفوع بعناوين عدّادات؛ التطبيق بتأكيد صريح فقط.
@@ -10065,13 +10068,13 @@ def run_retitle_counter_titles(apply=False, youtube=None, input_fn=input,
         print_fn("لا شيء قابلاً للتطبيق.")
         return 0
     try:
-        answer = input_fn(
+        answer = (input_fn or _read_confirmation)(
             f"سيُعاد عنونة {len(actionable)} فيديو على يوتيوب فعلياً. "
-            "اكتب «نعم» للتأكيد: ")
+            "اكتب «نعم» أو yes للتأكيد: ")
     except (EOFError, KeyboardInterrupt):
         print_fn("أُلغي — لم يُغيَّر شيء.")
         return 0
-    if str(answer or "").strip() != "نعم":
+    if str(answer or "").strip().lower() not in ("نعم", "yes"):
         print_fn("أُلغي — لم يُغيَّر شيء.")
         return 0
 

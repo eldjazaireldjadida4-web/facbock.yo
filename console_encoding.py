@@ -32,3 +32,32 @@ def reconfigure_std_streams_utf8() -> None:
             reconfigure(encoding="utf-8", errors="replace")
         except Exception:
             continue
+
+
+def read_confirmation(prompt: str) -> str:
+    """Read an interactive confirmation without trusting stdin text encoding.
+
+    In the frozen Windows build, ``input()`` can return mangled text for
+    Arabic piped/redirected input whatever the encoding, so a «نعم»
+    confirmation never matched and the action always cancelled. Reading
+    ``sys.stdin.buffer`` directly and decoding UTF-8 (with BOM) then
+    cp1256 as a fallback avoids that. EOF raises ``EOFError`` so callers
+    cancel cleanly.
+    """
+    try:
+        sys.stdout.write(prompt)
+        sys.stdout.flush()
+    except (OSError, ValueError, AttributeError):
+        pass
+    stream = getattr(sys.stdin, "buffer", None)
+    if stream is not None:
+        raw = stream.readline()
+        if not raw:
+            raise EOFError
+        for encoding in ("utf-8-sig", "cp1256"):
+            try:
+                return raw.decode(encoding).strip()
+            except UnicodeDecodeError:
+                continue
+        return raw.decode("utf-8", "replace").strip()
+    return input("").strip()

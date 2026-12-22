@@ -26,7 +26,7 @@ import sys
 from pathlib import Path
 
 from config_store import ConfigRecoveryError, read_config, write_config_atomically
-from console_encoding import reconfigure_std_streams_utf8
+from console_encoding import read_confirmation, reconfigure_std_streams_utf8
 
 def _resolve_app_dir() -> Path:
     """مجلد البرنامج: في النسخة المجمّدة يشير ``__file__`` إلى ``_internal``،
@@ -178,8 +178,13 @@ def _main_inner(args) -> int:
     if not changes:
         return 0
     if not args.yes:
-        answer = input("\nهل تطبّق هذه التغييرات؟ اكتب نعم: ").strip()
-        if answer not in {"نعم", "y", "Y", "yes"}:
+        try:
+            answer = read_confirmation(
+                "\nهل تطبّق هذه التغييرات؟ اكتب «نعم» أو yes: ")
+        except (EOFError, KeyboardInterrupt):
+            print("أُلغي التطبيق؛ لم يُعدَّل شيء.")
+            return 1
+        if answer.lower() not in {"نعم", "y", "yes"}:
             print("أُلغي التطبيق؛ لم يُعدَّل شيء.")
             return 1
     try:
