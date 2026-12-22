@@ -72,7 +72,7 @@ class _FakeYouTube:
             def list(self, **kwargs):
                 class _Req:
                     def execute(self_inner):
-                        return {"items": [{"snippet": {
+                        return {"items": [{"id": kwargs.get("id", ""), "snippet": {
                             "title": "480K", "description": "",
                             "categoryId": "25"}}]}
                 return _Req()

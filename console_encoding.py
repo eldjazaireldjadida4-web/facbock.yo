@@ -56,6 +56,9 @@ def read_confirmation(prompt: str) -> str:
             # piped line must not be swallowed whole into memory. An
             # over-long line simply will not match and cancels.
             raw = stream.readline(4096)
+            if len(raw) == 4096 and not raw.endswith(b"\n"):
+                # Truncated line: "yes" + padding must not confirm.
+                return ""
         except (OSError, ValueError) as error:
             # Closed stdin (headless/frozen) is a clean cancel, not a
             # traceback: callers already handle EOFError.

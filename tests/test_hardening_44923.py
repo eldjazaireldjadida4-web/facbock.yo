@@ -280,7 +280,7 @@ def test_gemini_400_with_key_problem_still_marks_invalid(monkeypatch, tmp_path: 
 
     assert text == "تمام"
     until = datetime.fromisoformat(updated[0]["exhausted_until"])
-    assert until > datetime.now() + timedelta(hours=1)  # حظر حتى منتصف الليل
+    assert until.timestamp() > (datetime.now() + timedelta(hours=1)).timestamp()  # حظر حتى منتصف الليل
     assert "غير صالح" in updated[0]["last_error"]
 
 

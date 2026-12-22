@@ -12,6 +12,7 @@ import logging
 import os
 import shutil
 import subprocess
+import time
 import glob
 import tempfile
 
@@ -54,7 +55,9 @@ def ffmpeg_available():
         return False
 
 # ذاكرة فحص NVENC لكل مسار ffmpeg: الفحص عملية خارجية فلا يتكرر كل فيديو.
-_NVENC_CACHE: dict[str, bool] = {}
+_NVENC_CACHE: dict[str, tuple[bool, float]] = {}
+_NVENC_FAILURES: dict[str, int] = {}
+_NVENC_CACHE_TTL = 600.0
 
 
 def nvenc_available(ffmpeg_bin=None):
@@ -67,8 +70,13 @@ def nvenc_available(ffmpeg_bin=None):
     ffmpeg_bin = ffmpeg_bin or shutil.which("ffmpeg")
     if not ffmpeg_bin:
         return False
-    if ffmpeg_bin in _NVENC_CACHE:
-        return _NVENC_CACHE[ffmpeg_bin]
+    if _NVENC_FAILURES.get(ffmpeg_bin, 0) >= 3:
+        return False
+    cached = _NVENC_CACHE.get(ffmpeg_bin)
+    if cached is not None:
+        available, stamp = cached if isinstance(cached, tuple) else (cached, 0)
+        if available or (time.monotonic() - stamp) < _NVENC_CACHE_TTL:
+            return bool(available)
     available = False
     try:
         result = subprocess.run(
@@ -78,8 +86,17 @@ def nvenc_available(ffmpeg_bin=None):
         available = result.returncode == 0 and "h264_nvenc" in (result.stdout or "")
     except (OSError, subprocess.TimeoutExpired):
         available = False
-    _NVENC_CACHE[ffmpeg_bin] = available
+    _NVENC_CACHE[ffmpeg_bin] = (available, time.monotonic())
     return available
+
+
+def note_nvenc_result(ffmpeg_bin, success):
+    """Circuit breaker: 3 consecutive NVENC failures disable it."""
+    ffmpeg_bin = ffmpeg_bin or shutil.which("ffmpeg") or ""
+    if success:
+        _NVENC_FAILURES[ffmpeg_bin] = 0
+    else:
+        _NVENC_FAILURES[ffmpeg_bin] = _NVENC_FAILURES.get(ffmpeg_bin, 0) + 1
 
 
 # مهلة كل محاولة ترميز شعار؛ محاولتان كحد أقصى (NVENC ثم libx264
@@ -136,7 +153,7 @@ def durations_match(source_duration, output_duration):
     except (TypeError, ValueError):
         return True
     if source <= 0:
-        return True
+        return output > 0
     return abs(output - source) <= max(1.0, 0.02 * source)
 
 
@@ -408,6 +425,8 @@ def apply_logo_overlay(input_path, logo_path, position_name="أعلى اليمي
             use_nvenc = bool(hw_encode) and nvenc_available(ffmpeg_bin)
             failure = _run_logo_encode_attempt(
                 cmd, tail, use_nvenc, out_path, source_duration)
+            if use_nvenc:
+                note_nvenc_result(ffmpeg_bin, failure is None)
             if use_nvenc and failure is not None:
                 logging.warning(
                     "NVENC logo overlay failed, retrying with libx264: %s",

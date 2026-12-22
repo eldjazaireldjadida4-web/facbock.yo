@@ -320,6 +320,7 @@ def release_policy_holds(
         entry = dict(item)
         if entry.get("last_error") in RELEASABLE_QUEUE_ERRORS:
             entry["last_error"] = ""
+            entry["attempts"] = 0
             count += 1
         released.append(entry)
     return released, count
@@ -383,6 +384,7 @@ def release_policy_holds_for_ids(
         source_id = str(entry.get("id") or "").strip()
         if source_id in wanted and entry.get("last_error") in RELEASABLE_QUEUE_ERRORS:
             entry["last_error"] = ""
+            entry["attempts"] = 0
             count += 1
         released.append(entry)
     return released, count

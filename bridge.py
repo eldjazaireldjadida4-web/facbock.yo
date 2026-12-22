@@ -109,8 +109,13 @@ def bridge_config_errors(enabled: bool, port: object, token: object) -> list[str
 
 # ── تنقيح التقارير وحفظها ────────────────────────────────────────────────
 
+_PATH_RE = re.compile(r"(?:[A-Za-z]:\\[^\s\"']+|(?<![\w:/])/(?:[^\s\"'/]+/)+[^\s\"']*)")
+
+
 def _sanitize_text(value: object, limit: int = _MAX_TEXT) -> str:
-    return redact_sensitive_text(str(value or ""))[:limit]
+    text = redact_sensitive_text(str(value or ""))
+    text = _PATH_RE.sub("[path]", text)
+    return text[:limit]
 
 
 def sanitize_cycle_report(report: object) -> dict:
@@ -223,6 +228,7 @@ class BridgeServer:
                  reports_path: str | os.PathLike[str],
                  host: str = "127.0.0.1", log_cb=None,
                  dry_run_cooldown_seconds: float = DRY_RUN_COOLDOWN_SECONDS,
+                 token_provider=None,
                  connection_timeout: float = CONNECTION_TIMEOUT_SECONDS):
         token = str(token or "").strip()
         if len(token) < MIN_TOKEN_LENGTH:
@@ -246,6 +252,9 @@ class BridgeServer:
         self._dry_run_runner = dry_run_runner
         self._reports_path = reports_path
         self._log_cb = log_cb
+        self._token_provider = token_provider
+        self._last_preflight_at = 0.0
+        self._preflight_lock = threading.Lock()
         self._dry_run_cooldown = max(0.0, float(dry_run_cooldown_seconds))
         self._connection_timeout = max(0.1, float(connection_timeout))
         self._httpd: ThreadingHTTPServer | None = None
@@ -326,7 +335,16 @@ class BridgeServer:
         المقارنة على بايتات UTF-8 فلا يرفع رمز مقدَّم غير لاتيني خطأً.
         """
         presented_bytes = str(presented or "").encode("utf-8", "surrogateescape")
-        if presented_bytes and hmac.compare_digest(presented_bytes, self._token_bytes):
+        current = self._token_bytes
+        if self._token_provider is not None:
+            try:
+                provided = self._token_provider()
+            except Exception:
+                provided = None
+            # Rotation/disable in config revokes immediately, even in
+            # the separate autostart process.
+            current = str(provided or "").encode("utf-8")
+        if presented_bytes and current and hmac.compare_digest(presented_bytes, current):
             with self._auth_lock:
                 self._auth_failures = 0
                 self._locked_until = 0.0
@@ -396,6 +414,12 @@ class BridgeServer:
                         return 400, {"error": "invalid_limit"}
                 return 200, {"reports": load_cycle_reports(self._reports_path, limit)}
             if path == "/actions/preflight":
+                with self._preflight_lock:
+                    now = time.monotonic()
+                    if now - self._last_preflight_at < 30:
+                        return 429, {"error": "preflight_cooldown",
+                                     "retry_after_seconds": int(30 - (now - self._last_preflight_at)) + 1}
+                    self._last_preflight_at = now
                 return 200, dict(self._preflight_runner() or {})
             if path == "/actions/dry-run":
                 # جسم الطلب يُتجاهل قصداً: لا يستطيع تعطيل المحاكاة أو
@@ -511,7 +535,9 @@ def _make_handler(server: BridgeServer):
             if close:
                 self.close_connection = True
                 self._drain_before_close()
-            clean_path = urlsplit(self.path or "/").path
+            clean_path = urlsplit(self.path or "/").path.rstrip("/") or "/"
+            if clean_path not in _ROUTES:
+                clean_path = "/<unknown>"
             server._log(f"جسر التقارير: {method} {clean_path} ← {status}")
 
         def _drain_before_close(self) -> None:

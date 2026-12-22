@@ -1,12 +1,12 @@
 ; Inno Setup script for facbock.yo (FB → YouTube Uploader Pro).
 ; Compile on Windows after building the bundle (build_windows.bat):
-;   "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" /DAppVersion=4.49.55 installer\facbock-yo.iss
+;   "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" /DAppVersion=4.49.56 installer\facbock-yo.iss
 ; or let the GitHub release workflow do it (.github/workflows/release.yml).
 ; The version is passed in with /DAppVersion; the default below must stay
 ; in sync with version.py (tests/test_packaging.py enforces this).
 
 #ifndef AppVersion
-  #define AppVersion "4.49.55"
+  #define AppVersion "4.49.56"
 #endif
 #define AppName "facbock.yo — FB to YouTube Uploader Pro"
 #define AppPublisher "eldjazaireldjadida4-web"
@@ -59,5 +59,31 @@ Name: "{autoprograms}\{#AppName}"; Filename: "{app}\facbock-yo.exe"
 Name: "{autoprograms}\facbock.yo Doctor (readiness check)"; Filename: "{app}\facbock-yo-doctor.exe"
 Name: "{autodesktop}\{#AppName}"; Filename: "{app}\facbock-yo.exe"; Tasks: desktopicon
 
+[Registry]
+; Remove the bridge autostart Run value on uninstall (created by the app).
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueName: "facbock-yo-bridge"; Flags: uninsdeletevalue dontcreatekey
+
 [Run]
 Filename: "{app}\facbock-yo.exe"; Description: "Launch facbock.yo"; Flags: postinstall nowait skipifsilent unchecked
+
+[Code]
+{ After an upgrade the installer closes the running bridge to replace
+  the exe; relaunch it when autostart+enabled are set in config.ini so
+  the bridge does not stay dead until next login. }
+procedure CurStepChanged(CurStep: TSetupStep);
+var
+  ConfigText: AnsiString;
+  Lower: string;
+  ResultCode: Integer;
+begin
+  if CurStep = ssPostInstall then
+  begin
+    if LoadStringFromFile(ExpandConstant('{app}\config.ini'), ConfigText) then
+    begin
+      Lower := Lowercase(string(ConfigText));
+      if (Pos('autostart = true', Lower) > 0) and (Pos('enabled = true', Lower) > 0) then
+        Exec(ExpandConstant('{app}\facbock-yo.exe'), '--bridge-autostart-run',
+             ExpandConstant('{app}'), SW_HIDE, ewNoWait, ResultCode);
+    end;
+  end;
+end;

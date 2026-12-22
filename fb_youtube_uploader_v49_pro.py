@@ -1,6 +1,6 @@
 """
 ╔══════════════════════════════════════════════════════════════╗
-║   FB → YouTube Uploader  v4.49.55 PRO — Reliable Core      ║
+║   FB → YouTube Uploader  v4.49.56 PRO — Reliable Core      ║
 ║   سجل رفع آمن • سحب أوضح • إعدادات اعتماديات موحّدة         ║
 ╚══════════════════════════════════════════════════════════════╝
 """
@@ -963,20 +963,45 @@ def _rotate_history_if_needed(max_bytes=10_000_000, backups=3):
         logging.exception("تعذر تدوير ملف الأرشيف")
 
 
+_HISTORY_LOCK = threading.Lock()
+
+
 def append_history(record):
     """أرشيف دائم لكل عملية (سطر JSON لكل حدث) مع دوران تلقائي."""
     record = dict(record)
     record.setdefault("ts", datetime.now(timezone.utc).isoformat(timespec="seconds"))
-    _rotate_history_if_needed()
+    for key in ("url", "error", "title", "caption", "previous_title"):
+        if isinstance(record.get(key), str):
+            record[key] = redact_sensitive_text(record[key])[:2000]
     try:
-        with open_private_append(HISTORY_FILE) as output:
-            output.write(json.dumps(record, ensure_ascii=False) + "\n")
-            output.flush()
-            os.fsync(output.fileno())
-        return True
-    except OSError:
-        logging.exception("تعذرت الكتابة في ملف الأرشيف")
-        return False
+        line = json.dumps(record, ensure_ascii=False, allow_nan=False,
+                          default=str) + "\n"
+    except (TypeError, ValueError):
+        record = {k: (str(v)[:500] if not isinstance(
+            v, (str, int, float, bool, type(None))) else v)
+            for k, v in record.items()}
+        line = json.dumps(record, ensure_ascii=False, allow_nan=False,
+                          default=str) + "\n"
+    with _HISTORY_LOCK:
+        _rotate_history_if_needed()
+        try:
+            with open_private_append(HISTORY_FILE) as output:
+                try:
+                    if os.name == "nt":
+                        import msvcrt
+                        msvcrt.locking(output.fileno(), msvcrt.LK_LOCK, 1)
+                    else:
+                        import fcntl
+                        fcntl.flock(output.fileno(), fcntl.LOCK_EX)
+                except (OSError, ImportError):
+                    pass
+                output.write(line)
+                output.flush()
+                os.fsync(output.fileno())
+            return True
+        except OSError:
+            logging.exception("تعذرت الكتابة في ملف الأرشيف")
+            return False
 
 
 _HISTORY_CAPTION_MAX = 1000
@@ -1013,7 +1038,8 @@ def prune_failed_queue(items, max_age_days=14):
     for item in items:
         ts = item.get("failed_at")
         try:
-            stale = float(ts) < cutoff
+            moment = float(ts)
+            stale = math.isfinite(moment) and moment < cutoff
         except (TypeError, ValueError):
             stale = False
         if stale and item.get("last_error") not in PROTECTED_QUEUE_STATUSES:
@@ -1113,11 +1139,21 @@ def sort_shorts_first(items):
     إعادة ترتيب معالجة فقط: لا حذف ولا دمج، فبوابات الحقوق والمراجعة
     ومنع التكرار تعمل على كل عنصر كما هي مهما كان موضعه.
     """
-    return sorted(
-        items,
-        key=lambda it: (0, _known_duration(it)) if _known_duration(it) is not None
-        else (1, 0.0),
-    )
+    now = time.time()
+
+    def key(it):
+        # Aging: retries waiting >1 day go first so fresh shorts cannot
+        # starve long/unknown items until prune deletes them.
+        try:
+            aged = float(it.get("failed_at") or 0) < now - 86400 and bool(it.get("failed_at"))
+        except (TypeError, ValueError):
+            aged = False
+        duration = _known_duration(it)
+        return (0 if aged else 1,
+                0 if duration is not None else 1,
+                duration or 0.0)
+
+    return sorted(items, key=key)
 
 
 def filter_new_reels(links, uploaded_ids, seen_ids, queued_ids):
@@ -1462,7 +1498,9 @@ class QuotaManager:
             try:
                 # بلا قصّ على الحد: قصّ العداد عند التحميل ثم حفظه كان يجعل
                 # خفض الحد وإعادته يفتح مقاعد استُهلكت فعلاً.
-                self.used = max(0, int(state.get(self._k_used, 0))) if self.date == today else 0
+                # Future-dated state (clock rollback) keeps its count:
+                # resetting would bypass the quota.
+                self.used = max(0, int(state.get(self._k_used, 0))) if self.date >= today else 0
             except (TypeError, ValueError):
                 self.used = 0
         else:
@@ -1534,13 +1572,14 @@ class QuotaManager:
         self._persist()
 
     def mark_exhausted(self):
+        self._refresh()
         self.used = self.daily_limit
         self._persist()
 
     def seconds_until_reset(self):
         now = pt_now()
         nxt = (now + timedelta(days=1)).replace(hour=0, minute=0, second=5, microsecond=0)
-        return max(60, int((nxt - now).total_seconds()))
+        return max(60, int(nxt.timestamp() - now.timestamp()))
 
 # ════════════════════════════════════════════════════
 # GEMINI AI — تحسين المحتوى بالذكاء الاصطناعي مع تدوير المفاتيح
@@ -1908,6 +1947,7 @@ def record_bridge_cycle_report(ctx, settings, stats, cycle_started_epoch):
 
 
 _config_reload_lock = threading.Lock()
+_config_reload_error = ""
 
 
 def _reload_config_fresh():
@@ -1923,17 +1963,19 @@ def _reload_config_fresh():
     بايتات config.ini — طلب GET /status لا يغيّر شيئاً على القرص.
     الاسترداد من النسخ الاحتياطية يبقى لقراءة بدء التشغيل فقط.
     """
-    global config
+    global config, _config_reload_error
     with _config_reload_lock:
         try:
             cfg = read_config_strict(CONFIG_FILE)
         except Exception as error:
+            _config_reload_error = redact_sensitive_text(str(error))[:200]
             logging.warning(
                 "تعذر إعادة قراءة config.ini (%s)؛ أبقي الإعدادات السابقة "
                 "دون أي تعديل على الملف.",
                 redact_sensitive_text(str(error))[:200],
             )
             return config
+        _config_reload_error = ""
         config = cfg
         return cfg
 
@@ -1952,6 +1994,24 @@ def _queue_alert_threshold(cfg=None):
     if value < 0:
         return 200
     return min(value, 100000)
+
+
+def _duplicate_review_count():
+    try:
+        return sum(1 for item in load_failed_queue()
+                   if item.get("last_error") == "duplicate_review_required")
+    except Exception:
+        return None
+
+
+def _bridge_token_provider():
+    cfg = _reload_config_fresh()
+    try:
+        if not cfg.getboolean("BRIDGE", "ENABLED", fallback=False):
+            return ""
+    except Exception:
+        return ""
+    return cfg.get("BRIDGE", "TOKEN", fallback="").strip()
 
 
 def _bridge_status_payload(is_busy_cb=None):
@@ -1996,8 +2056,10 @@ def _bridge_status_payload(is_busy_cb=None):
         "queue_size": queue_size,
         "dry_run": bool(dry_run_flag),
         "rights_gate_mode": (
-            cfg.get("STUDIO", "RIGHTS_GATE_MODE", fallback="strict").strip() or "strict"
+            cfg.get("STUDIO", "RIGHTS_GATE_MODE", fallback="strict").strip()[:32] or "strict"
         ).lower(),
+        "config_reload_error": _config_reload_error,
+        "duplicate_review_count": _duplicate_review_count(),
         "review_before_upload": bool(review_flag),
         "totals": {
             "uploaded": totals.get("total_uploaded", 0),
@@ -2075,6 +2137,8 @@ def _bridge_dry_run_action(is_busy_cb=None):
     def worker():
         global _bridge_dry_run_active
         try:
+            # build_cli_settings clamps numeric settings to safe ranges,
+            # so a hand-edited extreme value cannot hang the dry-run.
             settings = build_cli_settings(_reload_config_fresh())
             settings["dry_run"] = True
             settings["dry_run_limit"] = dry_run_limit_from_settings(
@@ -2116,7 +2180,10 @@ def sync_bridge_server(is_busy_cb=None, log_cb=None, force_enable=False):
     global _bridge_server, _bridge_server_key
     settings = bridge_settings_from_config()
     enabled = bool(settings["enabled"] or force_enable)
-    key = (enabled, settings["port"], settings["token"])
+    # Token rotation/disable revokes via token_provider on every
+    # request, so the key no longer needs the token (no restart, and
+    # the separate autostart process revokes too).
+    key = (enabled, settings["port"])
     with _bridge_state_lock:
         if _bridge_server is not None and _bridge_server.running and key == _bridge_server_key:
             return _bridge_server, None
@@ -2137,6 +2204,7 @@ def sync_bridge_server(is_busy_cb=None, log_cb=None, force_enable=False):
             dry_run_runner=lambda: _bridge_dry_run_action(is_busy_cb),
             reports_path=BRIDGE_REPORTS_FILE,
             log_cb=log_cb,
+            token_provider=_bridge_token_provider,
         )
         try:
             server.start()
@@ -3183,14 +3251,14 @@ def _read_history():
         return []
     out = []
     try:
-        with open(HISTORY_FILE, "r", encoding="utf-8") as f:
+        with open(HISTORY_FILE, "r", encoding="utf-8", errors="replace") as f:
             for line in f:
                 line = line.strip()
                 if not line:
                     continue
                 try:
                     out.append(json.loads(line))
-                except ValueError:
+                except (ValueError, RecursionError):
                     continue
     except OSError:
         pass
@@ -6937,6 +7005,7 @@ class App:
             "dry_run": dry_run,
             "dry_run_limit": _config_int("SETTINGS", "DRY_RUN_LIMIT", DEFAULT_DRY_RUN_LIMIT),
             "shorts_first": _config_bool("SETTINGS", "SHORTS_FIRST", True),
+            "queue_alert_threshold": _queue_alert_threshold(),
             "content_review_enabled": content_review_enabled,
             "cutter_root": cutter_root,
             "allow_public_automation": allow_public_automation,
@@ -7293,6 +7362,7 @@ class App:
             self._requeue_unprocessed(failed_q, retry_items)
             save_failed_queue(failed_q)
             self._log("أُجّلت الدورة قبل السحب بسبب الشبكة؛ لم يُنزّل أو يُرفع أي فيديو، وبقيت العناصر معلّقة للمحاولة التالية.")
+            record_bridge_cycle_report(ctx, settings, {"up_count": 0, "fail_count": 0, "pending": len(failed_q), "dry_count": 0}, cycle_started)
             return 0, 0
 
         # ─── 1) سحب الروابط من كل الصفحات (متصفح واحد يُعاد استخدامه) ───
@@ -7432,6 +7502,7 @@ class App:
             ctx["facebook_network_unavailable"] = False
             self._log("أُوقفت الدورة قبل أي تنزيل أو رفع بسبب جلسة Facebook؛ حُفظت العناصر المكتشفة لإكمالها بعد تحديث الجلسة.")
             self._safe_quit_driver(driver)
+            record_bridge_cycle_report(ctx, settings, {"up_count": up_count, "fail_count": fail_count + max(1, scrape_failures), "pending": len(failed_q), "dry_count": dry_count}, cycle_started)
             return up_count, fail_count + max(1, scrape_failures)
         if scrape_failures:
             fail_count += max(0, scrape_failures - scrape_network_failures)
@@ -7474,6 +7545,7 @@ class App:
                 self._log("لا توجد فيديوهات جديدة — في انتظار الدورة القادمة.")
             save_failed_queue(failed_q)
             self._safe_quit_driver(driver)
+            record_bridge_cycle_report(ctx, settings, {"up_count": up_count, "fail_count": fail_count, "pending": len(failed_q), "dry_count": dry_count}, cycle_started)
             return up_count, fail_count
         self._log(f"هذه الدورة: {total} فيديو للمعالجة ({len(fresh)} جديد + {total - len(fresh)} إعادة محاولة)")
         gate_mode = str(settings.get("rights_gate_mode", "strict")).strip() or "strict"
@@ -7505,463 +7577,791 @@ class App:
             self._requeue_unprocessed(failed_q, process_list)
             save_failed_queue(failed_q)
             self._safe_quit_driver(driver)
+            record_bridge_cycle_report(ctx, settings, {"up_count": up_count, "fail_count": fail_count + 1, "pending": len(failed_q), "dry_count": dry_count}, cycle_started)
             return up_count, fail_count + 1
 
         _set_cycle_progress(phase="processing", index=0, total=total)
         for index, item in enumerate(process_list, start=1):
-            _set_cycle_progress(phase="processing", index=index, total=total)
-            if self._stop.is_set():
-                self._requeue_unprocessed(failed_q, process_list[index - 1:])
-                break
-            if disk_free_gb() < settings["min_disk_gb"]:
-                self._log(f"مساحة القرص أقل من {settings['min_disk_gb']}GB — أُوقفت الدورة حمايةً للنظام.")
-                self._requeue_unprocessed(failed_q, process_list[index - 1:])
-                break
-
-            self._uiq.put(("progress", int(((index - 1) / total) * 100)))
-            tag = "إعادة" if item.get("retry") else ""
-            self._log(f"{tag} [{index}/{total}] {item['url']}")
-
-            video_data = None
-            preserve_facebook_title = bool(settings.get("preserve_facebook_title", True))
             try:
-                video_data = download_video(
-                    item["url"], item.get("page", ""), self._log,
-                    MAX_RETRIES,
-                    False if preserve_facebook_title else settings["remove_tags"],
-                    cookies,
-                    self._stop,
-                    False if preserve_facebook_title else settings.get("omit_source_page_name", True),
-                    output_dir=settings.get("video_directory", VIDEO_DIRECTORY),
-                    title_hint=item.get("title_hint", ""),
-                    page_title_fetcher=(
-                        (lambda u: self._rescue_title_via_driver(driver, u))
-                        if driver is not None else None
-                    ),
-                    preserve_facebook_title=preserve_facebook_title,
-                )
-            except StopRequested:
-                self._log("أُوقف التنزيل الجاري بناءً على طلب المستخدم.")
-                self._requeue_unprocessed(failed_q, process_list[index - 1:])
-                save_failed_queue(failed_q)
-                break
-            except PipelineFailure as failure:
-                self._log(str(failure))
-                if failure.code == "facebook_auth_required":
-                    ctx["facebook_auth_required"] = True
+                _set_cycle_progress(phase="processing", index=index, total=total)
+                if self._stop.is_set():
+                    self._requeue_unprocessed(failed_q, process_list[index - 1:])
+                    break
+                if disk_free_gb() < settings["min_disk_gb"]:
+                    self._log(f"مساحة القرص أقل من {settings['min_disk_gb']}GB — أُوقفت الدورة حمايةً للنظام.")
+                    self._requeue_unprocessed(failed_q, process_list[index - 1:])
+                    break
+
+                self._uiq.put(("progress", int(((index - 1) / total) * 100)))
+                tag = "إعادة" if item.get("retry") else ""
+                self._log(f"{tag} [{index}/{total}] {item['url']}")
+
+                video_data = None
+                preserve_facebook_title = bool(settings.get("preserve_facebook_title", True))
+                try:
+                    video_data = download_video(
+                        item["url"], item.get("page", ""), self._log,
+                        MAX_RETRIES,
+                        False if preserve_facebook_title else settings["remove_tags"],
+                        cookies,
+                        self._stop,
+                        False if preserve_facebook_title else settings.get("omit_source_page_name", True),
+                        output_dir=settings.get("video_directory", VIDEO_DIRECTORY),
+                        title_hint=item.get("title_hint", ""),
+                        page_title_fetcher=(
+                            (lambda u: self._rescue_title_via_driver(driver, u))
+                            if driver is not None else None
+                        ),
+                        preserve_facebook_title=preserve_facebook_title,
+                    )
+                except StopRequested:
+                    self._log("أُوقف التنزيل الجاري بناءً على طلب المستخدم.")
                     self._requeue_unprocessed(failed_q, process_list[index - 1:])
                     save_failed_queue(failed_q)
                     break
-                fail_count += 1
-                self._handle_failure(
-                    failed_q, seen_ids, item, failure.code, settings,
-                    failure_details=failure,
-                )
-                append_history({
-                    "source_id": item["id"], "url": item["url"],
-                    "page": item.get("page", ""), "status": failure.code,
-                    "error": str(failure), "failure_stage": failure.stage,
-                    "failure_cause": failure.cause, "next_action": failure.action,
-                })
-                continue
-            if not video_data:
-                failure = PipelineFailure(
-                    "تنزيل الفيديو", "download_missing_output",
-                    "لم يُرجع yt-dlp ملفاً صالحاً.",
-                    "تحقق من رابط Facebook والجلسة والاتصال ثم أعد المحاولة.",
-                    retryable=True,
-                )
-                self._log(str(failure))
-                fail_count += 1
-                self._handle_failure(
-                    failed_q, seen_ids, item, failure.code, settings,
-                    failure_details=failure,
-                )
-                continue
-            self.stats["total_downloaded"] = self.stats.get("total_downloaded", 0) + 1
-            if _known_duration(video_data) is not None:
-                item["duration"] = _known_duration(video_data)
-
-            _ok_media, _media_info = validate_media(
-                video_data["file"], expected_duration=video_data.get("duration")
-            )
-            if not _ok_media:
-                failure = PipelineFailure(
-                    "فحص سلامة الفيديو",
-                    str(_media_info.get("error", "invalid_media")),
-                    str(_media_info.get("cause", "تعذر إثبات سلامة الملف.")),
-                    str(_media_info.get("action", "أعد التنزيل ثم أعد الفحص.")),
-                    retryable=True,
-                )
-                self._log(str(failure))
-                self._cleanup_file(video_data)
-                fail_count += 1
-                self._handle_failure(
-                    failed_q, seen_ids, item, failure.code, settings,
-                    failure_details=failure,
-                )
-                append_history({
-                    "source_id": item["id"], "url": item["url"],
-                    "page": item.get("page", ""), "status": failure.code,
-                    "error": str(failure), "failure_stage": failure.stage,
-                    "failure_cause": failure.cause, "next_action": failure.action,
-                })
-                continue
-
-            title_missing = bool(video_data.get("title_generic")) or is_generic_title(
-                video_data.get("title", "")
-            )
-            if preserve_facebook_title and title_missing:
-                video_data["title"] = ""
-                video_data["title_generic"] = True
-                video_data["title_missing"] = True
-                message = (
-                    "Facebook لم يوفر عنواناً واضحاً؛ لن أرفع عنواناً مُختلقاً أو مُعاد الصياغة. "
-                    "أدخل عنواناً يدوياً في المراجعة أو حسّن استخراج عنوان المصدر."
-                )
-                if not settings.get("review_before_upload", False):
-                    self._log(message + " أُعيد العنصر إلى قائمة الانتظار.")
-                    self._cleanup_file(video_data)
-                    failed_q = upsert_queue_item(failed_q, {
-                        **item,
-                        "last_error": "facebook_title_missing",
-                        "upload_title": "",
-                    })
-                    save_failed_queue(failed_q)
+                except PipelineFailure as failure:
+                    self._log(str(failure))
+                    if failure.code == "facebook_auth_required":
+                        ctx["facebook_auth_required"] = True
+                        self._requeue_unprocessed(failed_q, process_list[index - 1:])
+                        save_failed_queue(failed_q)
+                        break
+                    fail_count += 1
+                    self._handle_failure(
+                        failed_q, seen_ids, item, failure.code, settings,
+                        failure_details=failure,
+                    )
                     append_history({
                         "source_id": item["id"], "url": item["url"],
-                        "page": item.get("page", ""), "title": "",
-                        "status": "facebook_title_missing", "error": message,
+                        "page": item.get("page", ""), "status": failure.code,
+                        "error": str(failure), "failure_stage": failure.stage,
+                        "failure_cause": failure.cause, "next_action": failure.action,
                     })
+                    continue
+                if not video_data:
+                    failure = PipelineFailure(
+                        "تنزيل الفيديو", "download_missing_output",
+                        "لم يُرجع yt-dlp ملفاً صالحاً.",
+                        "تحقق من رابط Facebook والجلسة والاتصال ثم أعد المحاولة.",
+                        retryable=True,
+                    )
+                    self._log(str(failure))
                     fail_count += 1
+                    self._handle_failure(
+                        failed_q, seen_ids, item, failure.code, settings,
+                        failure_details=failure,
+                    )
                     continue
-                self._log(message + " أدخل عنواناً بنفسك في نافذة المراجعة.")
+                self.stats["total_downloaded"] = self.stats.get("total_downloaded", 0) + 1
+                if _known_duration(video_data) is not None:
+                    item["duration"] = _known_duration(video_data)
 
-            media_hash = ""
-            if settings.get("dedupe_content", True):
-                try:
-                    media_hash = file_sha256(video_data["file"])
-                    video_data["source_sha256"] = media_hash
-                except OSError as error:
-                    logging.warning("تعذر حساب بصمة المقطع %s: %s", video_data.get("file"), error)
-                if media_hash and is_known_media_hash(media_hash):
-                    self._log("هذا ملف مطابق تماماً لفيديو سبق رفعه؛ أُلغي الرفع.")
+                _ok_media, _media_info = validate_media(
+                    video_data["file"], expected_duration=video_data.get("duration")
+                )
+                if not _ok_media:
+                    failure = PipelineFailure(
+                        "فحص سلامة الفيديو",
+                        str(_media_info.get("error", "invalid_media")),
+                        str(_media_info.get("cause", "تعذر إثبات سلامة الملف.")),
+                        str(_media_info.get("action", "أعد التنزيل ثم أعد الفحص.")),
+                        retryable=True,
+                    )
+                    self._log(str(failure))
                     self._cleanup_file(video_data)
-                    save_seen_id(item["id"]); seen_ids.add(item["id"])
-                    append_history({"source_id": item["id"], "url": item["url"],
-                                    "page": item.get("page", ""), "title": video_data.get("title", ""),
-                                    "status": "skipped", "error": "تطابق SHA-256 مع فيديو مرفوع سابقاً"})
-                    continue
-                try:
-                    frame_fingerprint = extract_video_fingerprint(
-                        video_data["file"], video_data.get("duration")
+                    fail_count += 1
+                    self._handle_failure(
+                        failed_q, seen_ids, item, failure.code, settings,
+                        failure_details=failure,
                     )
-                    video_data["frame_fingerprint"] = frame_fingerprint
-                    frame_matches = find_video_fingerprint_matches(
-                        frame_fingerprint, load_state().get("video_frame_fingerprints", [])
-                    )
-                    if frame_matches:
-                        self._log("عُثر على تشابه بصري مع فيديو رفعه هذا المشروع سابقاً؛ ستُطلب مراجعة بشرية.")
-                        video_data["visual_duplicate_matches"] = frame_matches
-                except Exception as error:
-                    logging.warning("تعذر استخراج بصمة الإطارات: %s", error)
-                    video_data["frame_fingerprint"] = None
-
-            # ─── فلتر المدة ───
-            ok_dur, why = duration_ok(video_data.get("duration", 0),
-                                      settings["min_duration"], settings["max_duration"])
-            if not ok_dur:
-                self._log(f"تخطي ({why}): {video_data['title'][:40]}")
-                self._cleanup_file(video_data)
-                save_seen_id(item["id"]); seen_ids.add(item["id"])
-                append_history({"source_id": item["id"], "url": item["url"],
-                                "page": item.get("page", ""), "status": "skipped",
-                                "error": f"فلتر المدة: {why}"})
-                continue
-
-            # ─── مقارنة الملف والعنوان بتاريخ القناة ───
-            duplicate_matches = list(video_data.get("visual_duplicate_matches", []))
-            if settings.get("dedupe_content", True):
-                if is_duplicate_content(video_data.get("title", "")):
-                    duplicate_matches.append({
-                        "video_id": "", "title": "عنوان مشابه رُفع سابقاً بواسطة هذا المشروع",
-                        "published_at": "", "duration": None, "similarity": 1.0,
-                        "duration_delta": None,
+                    append_history({
+                        "source_id": item["id"], "url": item["url"],
+                        "page": item.get("page", ""), "status": failure.code,
+                        "error": str(failure), "failure_stage": failure.stage,
+                        "failure_cause": failure.cause, "next_action": failure.action,
                     })
-                duplicate_matches.extend(find_channel_title_matches(
-                    video_data.get("title", ""), video_data.get("duration"), channel_videos
-                ))
-                unique_matches = {}
-                for match in duplicate_matches:
-                    key = match.get("video_id") or match.get("title", "")
-                    unique_matches[key] = match
-                duplicate_matches = list(unique_matches.values())
-                if duplicate_matches:
-                    if settings.get("review_before_upload", False):
-                        video_data["duplicate_matches"] = duplicate_matches
-                        self._log(f"عُثر على {len(duplicate_matches)} عنوان مشابه في القناة؛ راجعه قبل الرفع.")
+                    continue
+
+                title_missing = bool(video_data.get("title_generic")) or is_generic_title(
+                    video_data.get("title", "")
+                )
+                if preserve_facebook_title and title_missing:
+                    video_data["title"] = ""
+                    video_data["title_generic"] = True
+                    video_data["title_missing"] = True
+                    message = (
+                        "Facebook لم يوفر عنواناً واضحاً؛ لن أرفع عنواناً مُختلقاً أو مُعاد الصياغة. "
+                        "أدخل عنواناً يدوياً في المراجعة أو حسّن استخراج عنوان المصدر."
+                    )
+                    if not settings.get("review_before_upload", False):
+                        self._log(message + " أُعيد العنصر إلى قائمة الانتظار.")
+                        self._cleanup_file(video_data)
+                        item["upload_title"] = ""
+                        self._handle_failure(failed_q, seen_ids, item,
+                                             "facebook_title_missing", settings)
+                        append_history({
+                            "source_id": item["id"], "url": item["url"],
+                            "page": item.get("page", ""), "title": "",
+                            "status": "facebook_title_missing", "error": message,
+                        })
+                        fail_count += 1
+                        continue
+                    self._log(message + " أدخل عنواناً بنفسك في نافذة المراجعة.")
+
+                media_hash = ""
+                if settings.get("dedupe_content", True):
+                    try:
+                        media_hash = file_sha256(video_data["file"])
+                        video_data["source_sha256"] = media_hash
+                    except OSError as error:
+                        logging.warning("تعذر حساب بصمة المقطع %s: %s", video_data.get("file"), error)
+                    if media_hash and is_known_media_hash(media_hash):
+                        self._log("هذا ملف مطابق تماماً لفيديو سبق رفعه؛ أُلغي الرفع.")
+                        self._cleanup_file(video_data)
+                        if not settings.get("dry_run"):
+                            save_seen_id(item["id"]); seen_ids.add(item["id"])
+                        append_history({"source_id": item["id"], "url": item["url"],
+                                        "page": item.get("page", ""), "title": video_data.get("title", ""),
+                                        "status": "skipped", "error": "تطابق SHA-256 مع فيديو مرفوع سابقاً"})
+                        continue
+                    try:
+                        frame_fingerprint = extract_video_fingerprint(
+                            video_data["file"], video_data.get("duration")
+                        )
+                        video_data["frame_fingerprint"] = frame_fingerprint
+                        frame_matches = find_video_fingerprint_matches(
+                            frame_fingerprint, load_state().get("video_frame_fingerprints", [])
+                        )
+                        if frame_matches:
+                            self._log("عُثر على تشابه بصري مع فيديو رفعه هذا المشروع سابقاً؛ ستُطلب مراجعة بشرية.")
+                            video_data["visual_duplicate_matches"] = frame_matches
+                    except Exception as error:
+                        logging.warning("تعذر استخراج بصمة الإطارات: %s", error)
+                        video_data["frame_fingerprint"] = None
+
+                # ─── فلتر المدة ───
+                ok_dur, why = duration_ok(video_data.get("duration", 0),
+                                          settings["min_duration"], settings["max_duration"])
+                if not ok_dur:
+                    self._log(f"تخطي ({why}): {video_data['title'][:40]}")
+                    self._cleanup_file(video_data)
+                    if not settings.get("dry_run"):
+                        save_seen_id(item["id"]); seen_ids.add(item["id"])
+                    append_history({"source_id": item["id"], "url": item["url"],
+                                    "page": item.get("page", ""), "status": "skipped",
+                                    "error": f"فلتر المدة: {why}"})
+                    continue
+
+                # ─── مقارنة الملف والعنوان بتاريخ القناة ───
+                duplicate_matches = list(video_data.get("visual_duplicate_matches", []))
+                if settings.get("dedupe_content", True):
+                    if is_duplicate_content(video_data.get("title", "")):
+                        duplicate_matches.append({
+                            "video_id": "", "title": "عنوان مشابه رُفع سابقاً بواسطة هذا المشروع",
+                            "published_at": "", "duration": None, "similarity": 1.0,
+                            "duration_delta": None,
+                        })
+                    duplicate_matches.extend(find_channel_title_matches(
+                        video_data.get("title", ""), video_data.get("duration"), channel_videos
+                    ))
+                    unique_matches = {}
+                    for match in duplicate_matches:
+                        key = match.get("video_id") or match.get("title", "")
+                        unique_matches[key] = match
+                    duplicate_matches = list(unique_matches.values())
+                    if duplicate_matches:
+                        if settings.get("review_before_upload", False):
+                            video_data["duplicate_matches"] = duplicate_matches
+                            self._log(f"عُثر على {len(duplicate_matches)} عنوان مشابه في القناة؛ راجعه قبل الرفع.")
+                        else:
+                            self._log(f"احتمال تكرار العنوان ({video_data['title'][:40]}). حُفظ للمراجعة اليدوية؛ لم يُرفع ولم يُسجّل كمكتمل.")
+                            self._cleanup_file(video_data)
+                            failed_q.append({
+                                "id": item["id"], "url": item["url"],
+                                "page": item.get("page", ""),
+                                "attempts": item.get("attempts", 0),
+                                "last_error": "duplicate_review_required",
+                            })
+                            append_history({"source_id": item["id"], "url": item["url"],
+                                            "page": item.get("page", ""), "title": video_data["title"],
+                                            "status": "duplicate_review_required",
+                                            "duplicate_video_ids": [match.get("video_id") for match in duplicate_matches if match.get("video_id")],
+                                            "error": "عنوان مشابه؛ ينتظر مراجعة بشرية"})
+                            continue
+
+                rights_manifest_path = settings.get("rights_manifest_file") or RIGHTS_MANIFEST_FILE
+                rights_manifest_warning = ""
+                try:
+                    rights_record = get_rights_record(item["id"], rights_manifest_path)
+                except Exception as error:
+                    logging.warning("تعذر قراءة سجل الحقوق: %s", error)
+                    rights_record = None
+                    rights_manifest_warning = "تعذر قراءة rights_manifest.json؛ أصلح الملف قبل الرفع."
+
+                rights_errors = []
+                transformations = []
+                if settings.get("logo_enabled"):
+                    transformations.append("إضافة شعار القناة على الفيديو")
+                if settings.get("shorts_cut_enabled"):
+                    transformations.append("إعادة قص المشاهد وتنسيقها")
+                if settings.get("auto_shorts"):
+                    transformations.append("توليد نسخة عمودية مقصوصة")
+                if settings.get("ai_enabled"):
+                    transformations.append("إعادة صياغة العنوان والوصف تحريرياً بالذكاء الاصطناعي")
+                operator_gate = str(settings.get("rights_gate_mode", "strict")).strip() == "operator_confirmed"
+                if operator_gate and not rights_manifest_warning \
+                        and rights_record_errors(rights_record, bool(duplicate_matches)):
+                    if duplicate_matches:
+                        self._log("الإقرار العام في الإعدادات لا يحسم تشابه هذا الفيديو؛ يلزم توثيق الفرق لكل فيديو في نافذة المراجعة.")
                     else:
-                        self._log(f"احتمال تكرار العنوان ({video_data['title'][:40]}). حُفظ للمراجعة اليدوية؛ لم يُرفع ولم يُسجّل كمكتمل.")
+                        try:
+                            operator_record = build_operator_rights_record(
+                                item.get("url", ""),
+                                transformations,
+                                basis=str(settings.get("rights_operator_basis", "owned")).strip(),
+                                statement=str(settings.get("rights_operator_statement", "")).strip(),
+                                evidence_reference=str(settings.get("rights_operator_evidence", "")).strip(),
+                            )
+                        except ValueError as error:
+                            self._log(f"إقرار المشغل غير مكتمل: {error}؛ سيُوقف الرفع حتى تصحيحه.")
+                        else:
+                            operator_errors = rights_record_errors(operator_record, False)
+                            if operator_errors:
+                                self._log("إقرار المشغل غير مكتمل: " + "؛ ".join(operator_errors) + "؛ سيُوقف الرفع حتى تصحيحه.")
+                            else:
+                                try:
+                                    save_rights_record(item["id"], operator_record, rights_manifest_path)
+                                except Exception as error:
+                                    logging.warning("تعذر حفظ سجل الحقوق الآلي: %s", error)
+                                else:
+                                    rights_record = operator_record
+                                    self._log("يُرفع آلياً بناءً على إقرار المشغل المحفوظ في config.ini (RIGHTS_GATE_MODE=operator_confirmed).")
+                elif rights_record is None and not rights_manifest_warning and not duplicate_matches \
+                        and settings.get("rights_auto_draft", True):
+                    auto_record = build_auto_rights_record(item.get("url", ""), transformations)
+                    if auto_record is not None:
+                        try:
+                            save_rights_record(item["id"], auto_record, rights_manifest_path)
+                        except Exception as error:
+                            logging.warning("تعذر حفظ مسودة الحقوق الآلية: %s", error)
+                        else:
+                            rights_record = auto_record
+                            self._log("حُفظت مسودة توثيق غير معتمدة؛ لا تثبت الملكية أو الإذن.")
+
+                if not settings.get("review_before_upload", False):
+                    rights_errors = rights_record_errors(rights_record, bool(duplicate_matches))
+                    if rights_manifest_warning or rights_errors:
+                        reason = rights_manifest_warning or " | ".join(rights_errors)
+                        gate_mode = str(settings.get("rights_gate_mode", "strict")).strip() or "strict"
+                        self._log(f"أُوقف الرفع الآلي (بوابة الحقوق: {gate_mode}): {reason}.")
+                        if gate_mode == "operator_confirmed":
+                            self._log("الإقرار غير مكتمل: عبّئ «إقرار المشغل» في قسم حقوق النشر (لا يقل عن 25 حرفاً)، ثم احفظ الإعدادات وأعد التشغيل.")
                         self._cleanup_file(video_data)
                         failed_q.append({
                             "id": item["id"], "url": item["url"],
                             "page": item.get("page", ""),
                             "attempts": item.get("attempts", 0),
-                            "last_error": "duplicate_review_required",
+                            "last_error": "rights_review_required",
                         })
                         append_history({"source_id": item["id"], "url": item["url"],
-                                        "page": item.get("page", ""), "title": video_data["title"],
-                                        "status": "duplicate_review_required",
-                                        "duplicate_video_ids": [match.get("video_id") for match in duplicate_matches if match.get("video_id")],
-                                        "error": "عنوان مشابه؛ ينتظر مراجعة بشرية"})
+                                        "page": item.get("page", ""), "title": video_data.get("title", ""),
+                                        "status": "rights_review_required", "error": reason})
                         continue
 
-            rights_manifest_path = settings.get("rights_manifest_file") or RIGHTS_MANIFEST_FILE
-            rights_manifest_warning = ""
-            try:
-                rights_record = get_rights_record(item["id"], rights_manifest_path)
-            except Exception as error:
-                logging.warning("تعذر قراءة سجل الحقوق: %s", error)
-                rights_record = None
-                rights_manifest_warning = "تعذر قراءة rights_manifest.json؛ أصلح الملف قبل الرفع."
-
-            rights_errors = []
-            transformations = []
-            if settings.get("logo_enabled"):
-                transformations.append("إضافة شعار القناة على الفيديو")
-            if settings.get("shorts_cut_enabled"):
-                transformations.append("إعادة قص المشاهد وتنسيقها")
-            if settings.get("auto_shorts"):
-                transformations.append("توليد نسخة عمودية مقصوصة")
-            if settings.get("ai_enabled"):
-                transformations.append("إعادة صياغة العنوان والوصف تحريرياً بالذكاء الاصطناعي")
-            operator_gate = str(settings.get("rights_gate_mode", "strict")).strip() == "operator_confirmed"
-            if operator_gate and not rights_manifest_warning \
-                    and rights_record_errors(rights_record, bool(duplicate_matches)):
-                if duplicate_matches:
-                    self._log("الإقرار العام في الإعدادات لا يحسم تشابه هذا الفيديو؛ يلزم توثيق الفرق لكل فيديو في نافذة المراجعة.")
-                else:
+                if settings.get("ai_enabled") and settings.get("local_transcription_enabled"):
                     try:
-                        operator_record = build_operator_rights_record(
-                            item.get("url", ""),
-                            transformations,
-                            basis=str(settings.get("rights_operator_basis", "owned")).strip(),
-                            statement=str(settings.get("rights_operator_statement", "")).strip(),
-                            evidence_reference=str(settings.get("rights_operator_evidence", "")).strip(),
+                        transcript = transcribe_video_file(
+                            video_data.get("file", ""),
+                            settings.get("transcription_model", "base"),
+                            self._log,
+                            self._stop,
                         )
-                    except ValueError as error:
-                        self._log(f"إقرار المشغل غير مكتمل: {error}؛ سيُوقف الرفع حتى تصحيحه.")
-                    else:
-                        operator_errors = rights_record_errors(operator_record, False)
-                        if operator_errors:
-                            self._log("إقرار المشغل غير مكتمل: " + "؛ ".join(operator_errors) + "؛ سيُوقف الرفع حتى تصحيحه.")
-                        else:
-                            try:
-                                save_rights_record(item["id"], operator_record, rights_manifest_path)
-                            except Exception as error:
-                                logging.warning("تعذر حفظ سجل الحقوق الآلي: %s", error)
-                            else:
-                                rights_record = operator_record
-                                self._log("يُرفع آلياً بناءً على إقرار المشغل المحفوظ في config.ini (RIGHTS_GATE_MODE=operator_confirmed).")
-            elif rights_record is None and not rights_manifest_warning and not duplicate_matches \
-                    and settings.get("rights_auto_draft", True):
-                auto_record = build_auto_rights_record(item.get("url", ""), transformations)
-                if auto_record is not None:
-                    try:
-                        save_rights_record(item["id"], auto_record, rights_manifest_path)
-                    except Exception as error:
-                        logging.warning("تعذر حفظ مسودة الحقوق الآلية: %s", error)
-                    else:
-                        rights_record = auto_record
-                        self._log("حُفظت مسودة توثيق غير معتمدة؛ لا تثبت الملكية أو الإذن.")
+                        if transcript:
+                            video_data["transcript"] = transcript
+                    except TranscriptionCancelled:
+                        self._log("أُوقف التفريغ المحلي بناءً على طلب المستخدم؛ حُفظ المقطع لإكماله لاحقاً.")
+                        self._cleanup_file(video_data)
+                        self._requeue_unprocessed(failed_q, process_list[index - 1:])
+                        save_failed_queue(failed_q)
+                        break
+                    except LocalTranscriptionError as error:
+                        self._log(f"تعذر التفريغ المحلي؛ أتابع بالمعلومات المتاحة: {error}")
+                elif settings.get("local_transcription_enabled"):
+                    self._log("التفريغ المحلي يحتاج تفعيل تحسين Gemini AI؛ لم يُعالج الصوت.")
 
-            if not settings.get("review_before_upload", False):
-                rights_errors = rights_record_errors(rights_record, bool(duplicate_matches))
-                if rights_manifest_warning or rights_errors:
-                    reason = rights_manifest_warning or " | ".join(rights_errors)
-                    gate_mode = str(settings.get("rights_gate_mode", "strict")).strip() or "strict"
-                    self._log(f"أُوقف الرفع الآلي (بوابة الحقوق: {gate_mode}): {reason}.")
-                    if gate_mode == "operator_confirmed":
-                        self._log("الإقرار غير مكتمل: عبّئ «إقرار المشغل» في قسم حقوق النشر (لا يقل عن 25 حرفاً)، ثم احفظ الإعدادات وأعد التشغيل.")
-                    self._cleanup_file(video_data)
-                    failed_q.append({
-                        "id": item["id"], "url": item["url"],
+                # ─── تحسين الذكاء الاصطناعي (Gemini) قبل القواعد ───
+                configured_tags = settings.get("tags") or []
+                eff_tags = [configured_tags] if isinstance(configured_tags, str) else list(configured_tags)
+                # العنوان الأصلي من فيسبوك يُنقل كما هو (بعد التنظيف) ولا يعيد Gemini
+                # صياغته؛ الذكاء الاصطناعي يحسّن الوصف والوسوم فقط بطلب صريح من المشغل.
+                ai_meta = None
+                if settings.get("ai_enabled"):
+                    ai_meta = self._ai_metadata(item, video_data, settings)
+                    if ai_meta:
+                        if ai_meta.get("description"):
+                            video_data["desc"] = ai_meta["description"]
+                        for t in ai_meta.get("tags", []):
+                            if t not in eff_tags:
+                                eff_tags.append(t)
+                eff_tags = normalize_youtube_tags(eff_tags, self._log)
+
+                # ─── تحسين العنوان وبناء الوصف ───
+                if settings["title_optimize"] and not preserve_facebook_title:
+                    # عنوان النموذج يُستخدم فقط عندما أوقف المشغّل حماية عنوان
+                    # المصدر صراحةً؛ وكان يُولَّد ثم يُهمل تماماً قبل ذلك.
+                    ai_title = normalize_generated_title(
+                        str((ai_meta or {}).get("title") or "")
+                    )
+                    if ai_title and not is_generic_title(ai_title):
+                        video_data["title"] = ai_title
+                    else:
+                        video_data["title"] = optimize_title(
+                            video_data["title"], item.get("page", ""),
+                            duration=video_data.get("duration", 0),
+                            prefix=settings["title_prefix"], suffix=settings["title_suffix"],
+                            auto_shorts=settings["auto_shorts"],
+                            remove_hashtags=settings["remove_tags"])
+                source_names = list(video_data.get("source_names") or [])
+                if item.get("page"):
+                    source_names.insert(0, item["page"])
+                video_data["title"] = _prepare_facebook_title(
+                    video_data.get("title", ""),
+                    source_names,
+                    settings["remove_tags"],
+                    settings.get("omit_source_page_name", True),
+                    preserve_facebook_title,
+                )
+                video_data["preserve_facebook_title"] = preserve_facebook_title
+                if is_generic_title(video_data["title"]):
+                    # اسم صفحة فقط -> مسار التنظيف ينتج «مقطع فيديو»؛ رفعها يعني
+                    # فيديو بلا عنوان حقيقي على YouTube.
+                    placeholder_message = (
+                        "عنوان المصدر بعد التنظيف عام أو اسم صفحة فقط؛ لن يُرفع عنوان بديل "
+                        "مثل «مقطع فيديو»."
+                    )
+                    if not settings.get("review_before_upload", False):
+                        self._log(placeholder_message + " أُعيد العنصر لتراجع عنوانه يدوياً.")
+                        self._cleanup_file(video_data)
+                        item["upload_title"] = ""
+                        self._handle_failure(failed_q, seen_ids, item,
+                                             "facebook_title_missing", settings)
+                        append_history({
+                            "source_id": item["id"], "url": item["url"],
+                            "page": item.get("page", ""), "title": "",
+                            "status": "facebook_title_missing", "error": placeholder_message,
+                        })
+                        fail_count += 1
+                        continue
+                    self._log(placeholder_message + " أدخل عنواناً واضحاً في نافذة المراجعة.")
+                    video_data["title"] = ""
+                    video_data["title_missing"] = True
+                self._log(f"العنوان النهائي: {video_data['title'][:60]}")
+                source_page = video_data.get("source_page") or item.get("page", "")
+                source_url = video_data.get("source_url") or item.get("url", "")
+                video_data["desc"] = ensure_source_attribution(
+                    video_data.get("desc", ""), source_page, source_url
+                )
+                video_data["desc"] = build_description(
+                    video_data["desc"], settings["extra_description"],
+                    video_data["title"], eff_tags,
+                    auto_hashtags=settings["auto_hashtags"],
+                    credit_line=settings["credit_line"])
+
+                # ─── تركيب الشعار ───
+                branded_path = None
+                if settings["logo_enabled"]:
+                    branded_path = apply_logo_overlay(
+                        video_data["file"], settings["logo_path"],
+                        position_name=settings["logo_position"],
+                        scale_pct=settings["logo_scale"],
+                        opacity=settings["logo_opacity"],
+                        cover_old=settings["logo_cover_old"],
+                        plate=settings.get("logo_plate", True),
+                        landscape_cover_width_pct=settings["logo_cover_width"],
+                        secondary_enabled=settings.get("logo_secondary_enabled", False),
+                        secondary_cover_old=settings.get("logo_secondary_cover_old", True),
+                        log_cb=self._log,
+                        hw_encode=settings.get("logo_hw_encode", True))
+                    if branded_path:
+                        video_data["original_file"] = video_data["file"]
+                        video_data["file"] = branded_path
+                    else:
+                        self._log("تعذر تجهيز بطاقة الشعار؛ أُجّل المقطع ولن يُرفع بلا شعار.")
+                        fail_count += 1
+                        self._cleanup_file(video_data)
+                        self._handle_failure(failed_q, seen_ids, item,
+                                             "تعذر تركيب بطاقة الشعار", settings)
+                        self._requeue_unprocessed(failed_q, process_list[index:])
+                        break
+
+                # ─── تنظيف المقطع: faststart + إزالة البيانات الوصفية المسرّبة (v4.9) ───
+                cleaned = finalize_video(video_data["file"], self._log)
+                if cleaned and cleaned != video_data["file"]:
+                    video_data["original_file"] = video_data.get("original_file") or video_data["file"]
+                    video_data["file"] = cleaned
+
+                # ─── حصة الرفع مشتركة بين كل الحسابات المرتبطة بمشروع API ───
+                if not settings.get("dry_run") and not ctx["quota"].can_afford():
+                    if watch_mode:
+                        if not self._wait_for_quota_reset(ctx["quota"]):
+                            # طُلب الإيقاف أثناء انتظار التصفير: لا مراجعة محتوى
+                            # (قد تستغرق ساعة ونصف) ولا رفع؛ أعد العنصر وباقي
+                            # القائمة ثم اخرج من الدورة.
+                            self._cleanup_file(video_data, branded_path)
+                            self._requeue_unprocessed(failed_q, process_list[index - 1:])
+                            break
+                    else:
+                        self._log("اكتمل حد الرفع اليومي — أُوقف التشغيل اليدوي. فعّل المراقبة للاستئناف بعد إعادة الضبط.")
+                        self._cleanup_file(video_data, branded_path)
+                        self._requeue_unprocessed(failed_q, process_list[index - 1:])
+                        break
+
+                if settings.get("content_review_enabled"):
+                    review_report, review_status = run_policy_review(
+                        video_data, eff_tags, settings, self._log
+                    )
+                    if isinstance(review_report, dict):
+                        video_data["content_safety_review"] = review_report
+                    else:
+                        video_data.pop("content_safety_review", None)
+                    dry_run_review = settings.get("dry_run") and review_status == "dry_run_skipped"
+                    review_passed = review_status == "clear" and isinstance(review_report, dict)
+                    if not review_passed and not dry_run_review:
+                        fail_count += 1
+                        self._cleanup_file(video_data, branded_path)
+                        failed_q.append({
+                            "id": item["id"], "url": item["url"],
+                            "page": item.get("page", ""),
+                            "attempts": item.get("attempts", 0),
+                            "last_error": "content_safety_review_required",
+                        })
+                        append_history({
+                            "source_id": item["id"], "url": item["url"],
+                            "page": item.get("page", ""), "title": video_data.get("title", ""),
+                            "status": "content_safety_review_required",
+                            "content_review_status": review_status,
+                            "error": "لم يكتمل فحص سياسة المحتوى أو لم يجتز المراجعة.",
+                        })
+                        self._log("لم يُرفع الفيديو؛ أصلح سبب إيقاف بوابة الأمان ثم أعد فحصه.")
+                        continue
+
+                thumbnail_base_path = None
+                thumbnail_path = None
+                review_before_upload = bool(settings.get("review_before_upload", False))
+                if settings.get("thumbnail_enabled", True):
+                    if review_before_upload:
+                        thumbnail_base_path, thumbnail_path = create_thumbnail_preview(
+                            video_data["file"], video_data["title"], log_cb=self._log)
+                    else:
+                        thumbnail_path = generate_thumbnail(
+                            video_data["file"], video_data["title"], log_cb=self._log)
+
+                def cleanup_review_thumbnail():
+                    remove_thumbnail_preview(thumbnail_base_path, thumbnail_path)
+
+                item_privacy = settings.get("privacy", "private")
+                publication_approved = False
+                if review_before_upload:
+                    suggested_title = str(video_data.get("title") or "")
+                    if not suggested_title or video_data.get("title_missing"):
+                        # تلميح بطاقة فيسبوك غالباً عنوان حقيقي؛ عرضه أفضل من
+                        # حقل فارغ، مع رفض البدائل العامة.
+                        hint = str(item.get("title_hint") or "").strip()
+                        if hint:
+                            candidate = _prepare_facebook_title(
+                                hint, source_names, settings["remove_tags"],
+                                settings.get("omit_source_page_name", True),
+                                preserve_facebook_title,
+                            )
+                            if candidate and not is_generic_title(candidate):
+                                suggested_title = candidate
+                    review_payload = {
+                        "title": suggested_title,
+                        "description": video_data.get("desc", ""),
+                        "title_missing": bool(video_data.get("title_missing")),
+                        "privacy": item_privacy,
+                        "duration": video_data.get("duration", 0),
                         "page": item.get("page", ""),
-                        "attempts": item.get("attempts", 0),
-                        "last_error": "rights_review_required",
-                    })
-                    append_history({"source_id": item["id"], "url": item["url"],
+                        "scheduled": bool(settings.get("schedule_enabled")),
+                        "thumbnail_path": thumbnail_path,
+                        "thumbnail_base_path": thumbnail_base_path,
+                        "tags": list(eff_tags),
+                        "duplicate_matches": video_data.get("duplicate_matches", []),
+                        "channel_index_warning": channel_index_warning,
+                        "rights_record": rights_record,
+                        "rights_manifest_warning": rights_manifest_warning,
+                        "source_url": item.get("url", ""),
+                        "content_review_enabled": bool(settings.get("content_review_enabled")),
+                        "dry_run": bool(settings.get("dry_run")),
+                        "content_safety_review": video_data.get("content_safety_review"),
+                    }
+                    try:
+                        decision = wait_for_review_decision(self._uiq, self._stop, review_payload)
+                    except Exception:
+                        cleanup_review_thumbnail()
+                        raise
+
+                    action = decision.get("action")
+                    if action == "approve":
+                        # ما يكتبه المشغّل ويوافق عليه هو العنوان النهائي. تمريره
+                        # مرة أخرى على مسار التحسين كان يحذف اسم الصفحة/كلمات
+                        # الحشو من عنوان مقصود، وقد يعيده إلى «مقطع فيديو».
+                        video_data["title"] = str(decision.get("title", "")).strip()
+                        # لا نعيد تنظيف العنوان بعد أن وافق عليه المشغّل. يرفض
+                        # upload_video المحارف غير الصالحة بدلاً من تغيير العنوان بصمت.
+                        video_data["preserve_facebook_title"] = True
+                        video_data["title_missing"] = False
+                        video_data["desc"] = ensure_source_attribution(
+                            decision["description"], source_page, source_url
+                        )
+                        item_privacy = (
+                            "private" if settings.get("schedule_enabled")
+                            else decision.get("privacy", item_privacy)
+                        )
+                        if "thumbnail_path" in decision:
+                            thumbnail_path = decision["thumbnail_path"]
+                        approved_rights = decision.get("rights_record") or rights_record
+                        rights_errors = rights_record_errors(approved_rights, bool(duplicate_matches))
+                        if rights_errors:
+                            cleanup_review_thumbnail()
+                            self._cleanup_file(video_data, branded_path)
+                            failed_q.append({
+                                "id": item["id"], "url": item["url"],
+                                "page": item.get("page", ""),
+                                "attempts": item.get("attempts", 0),
+                                "last_error": "rights_review_required",
+                            })
+                            append_history({"source_id": item["id"], "url": item["url"],
+                                            "page": item.get("page", ""), "title": video_data.get("title", ""),
+                                            "status": "rights_review_required", "error": " | ".join(rights_errors)})
+                            self._log("لم يُرفع الفيديو: بيانات الحقوق أو الإضافة الأصلية غير مكتملة.")
+                            continue
+                        try:
+                            save_rights_record(item["id"], approved_rights, rights_manifest_path)
+                        except Exception as error:
+                            logging.exception("تعذر حفظ سجل الحقوق قبل الرفع")
+                            cleanup_review_thumbnail()
+                            self._cleanup_file(video_data, branded_path)
+                            self._requeue_unprocessed(failed_q, process_list[index - 1:])
+                            self._log(f"لم يُرفع الفيديو لأن سجل الحقوق لم يُحفظ بأمان: {error}")
+                            break
+                        rights_record = approved_rights
+                        self._log("تمت مراجعة الفيديو وحقوقه وحفظ سجل الحقوق قبل الرفع.")
+                        if settings.get("content_review_enabled") and not settings.get("dry_run"):
+                            final_caption = build_review_caption(video_data.get("desc", ""), eff_tags)
+                            review_passed, review_status = validate_content_review(
+                                video_data.get("content_safety_review"),
+                                video_data.get("file", ""),
+                                video_data.get("title", ""),
+                                final_caption,
+                            )
+                            if not review_passed:
+                                review_report, review_status = run_policy_review(
+                                    video_data, eff_tags, settings, self._log
+                                )
+                                if isinstance(review_report, dict):
+                                    video_data["content_safety_review"] = review_report
+                                else:
+                                    video_data.pop("content_safety_review", None)
+                                review_passed = review_status == "clear" and isinstance(review_report, dict)
+                            if not review_passed:
+                                cleanup_review_thumbnail()
+                                self._cleanup_file(video_data, branded_path)
+                                fail_count += 1
+                                failed_q.append({
+                                    "id": item["id"], "url": item["url"],
+                                    "page": item.get("page", ""),
+                                    "attempts": item.get("attempts", 0),
+                                    "last_error": "content_safety_review_required",
+                                })
+                                append_history({
+                                    "source_id": item["id"], "url": item["url"],
                                     "page": item.get("page", ""), "title": video_data.get("title", ""),
-                                    "status": "rights_review_required", "error": reason})
+                                    "status": "content_safety_review_required",
+                                    "content_review_status": review_status,
+                                    "error": "لم يجتز العنوان أو الوصف النهائي مراجعة سياسة المحتوى.",
+                                })
+                                self._log("أُوقف الرفع بعد تعديل البيانات؛ يلزم تقرير جديد مطابق للمحتوى النهائي.")
+                                continue
+                        publication_approved = True
+                    elif action == "skip":
+                        cleanup_review_thumbnail()
+                        self._cleanup_file(video_data, branded_path)
+                        save_seen_id(item["id"])
+                        seen_ids.add(item["id"])
+                        append_history({"source_id": item["id"], "url": item["url"],
+                                        "page": item.get("page", ""), "title": video_data.get("title", ""),
+                                        "status": "skipped_manual", "error": "تخطّاه المستخدم في المراجعة"})
+                        self._log("تخطّى المستخدم هذا الفيديو؛ لن يُرفع ولن يُعاد في الدورة التالية.")
+                        self._uiq.put(("progress", int((index / total) * 100)))
+                        continue
+                    else:
+                        cleanup_review_thumbnail()
+                        self._cleanup_file(video_data, branded_path)
+                        self._requeue_unprocessed(failed_q, process_list[index - 1:])
+                        self._log("أُوقف الرفع قبل النشر؛ أُعيد العنصر إلى قائمة الانتظار.")
+                        break
+
+                publish_at = None
+                if settings["schedule_enabled"]:
+                    publish_at = next_publish_time(settings["min_delay"], settings["max_delay"])
+                    self._log(f"مجدول للنشر: {publish_at.astimezone(timezone.utc).strftime('%Y-%m-%d %H:%M')} UTC")
+
+                self._log(f"رفع [{ctx['account']}]: {video_data['title'][:40]}...")
+                playlist_id = resolve_playlist_id(item, pages, settings)
+                upload_receipt_recorded = False
+                upload_receipt_video_id = ""
+                if settings.get("dry_run"):
+                    self._log("DRY-RUN: توقف قبل رفع الفيديو — لن تُحتسب حصة ولن يُسجّل كمرفوع.")
+                    result = "DRY_RUN"
+                else:
+                    def persist_upload_intent():
+                        nonlocal failed_q
+                        entry = {
+                            **item,
+                            "upload_title": video_data.get("title", ""),
+                            "upload_account": ctx.get("account", ""),
+                            "upload_privacy": "private" if publish_at else item_privacy,
+                            "scheduled_for": publish_at.isoformat() if publish_at else "",
+                        }
+                        failed_q = begin_upload_attempt(failed_q, entry)
+                        save_failed_queue(failed_q)
+
+                    def persist_upload_confirmation(youtube_video_id):
+                        nonlocal failed_q, upload_receipt_recorded, upload_receipt_video_id
+                        persist_upload_receipt(
+                            item["id"], youtube_video_id,
+                            account=ctx.get("account", ""), url=item["url"],
+                            page=item.get("page", ""), title=video_data.get("title", ""),
+                        )
+                        upload_receipt_recorded = True
+                        upload_receipt_video_id = youtube_video_id
+                        uploaded_ids.add(item["id"])
+                        try:
+                            save_uploaded_id(item["id"])
+                        except (OSError, RuntimeError, ValueError):
+                            logging.exception("YouTube upload receipt saved; legacy uploaded-id sync failed")
+                        history_saved = append_history({
+                            "source_id": item["id"], "url": item["url"],
+                            "page": item.get("page", ""), "title": video_data.get("title", ""),
+                            "account": ctx.get("account", ""),
+                            "caption": _source_caption_for_history(item, video_data),
+                            "youtube_id": youtube_video_id, "status": "uploaded",
+                        })
+                        if not history_saved:
+                            self._log("تأكد الرفع وحُفظ إيصال منع التكرار؛ تعذر تحديث history.jsonl فقط.")
+                        failed_q = remove_queue_item(failed_q, item["id"])
+                        try:
+                            save_failed_queue(failed_q)
+                        except (OSError, RuntimeError, ValueError):
+                            logging.exception("YouTube upload receipt saved; queue cleanup will be recovered on next cycle")
+                            self._log("تأكد الرفع وحُفظ الإيصال؛ تعذر تنظيف القائمة محلياً، وسيُسترد ذلك من الإيصال في الدورة التالية.")
+
+                    try:
+                        result = upload_video(
+                            ctx["yt"], video_data, item_privacy, playlist_id,
+                            eff_tags, settings["category"], publish_at, self._log,
+                            quota_manager=ctx["quota"],
+                            content_review_required=bool(settings.get("content_review_enabled")),
+                            publication_approved=publication_approved,
+                            allow_public_automation=bool(settings.get("allow_public_automation")),
+                            before_upload=persist_upload_intent,
+                            on_confirmed=persist_upload_confirmation,
+                            stop_event=self._stop,
+                        )
+                    except Exception:
+                        remove_thumbnail_preview(thumbnail_base_path, thumbnail_path)
+                        self._cleanup_file(video_data, branded_path)
+                        raise
+                known_results = {
+                    "CHANNEL_LIMIT_ERROR", "QUOTA_ERROR", "DRY_RUN",
+                    "INVALID_TITLE", "INVALID_DESCRIPTION", "INVALID_TAGS",
+                    "CONTENT_SAFETY_BLOCKED", "PUBLICATION_APPROVAL_REQUIRED",
+                    UPLOAD_NOT_STARTED, UPLOAD_RESULT_UNKNOWN, UPLOAD_REJECTED,
+                }
+                if upload_receipt_recorded and result != UPLOAD_REJECTED:
+                    result = upload_receipt_video_id
+                elif result is None or result is False:
+                    result = UPLOAD_NOT_STARTED
+                elif not isinstance(result, str):
+                    result = UPLOAD_RESULT_UNKNOWN
+                elif result not in known_results:
+                    confirmed_id = extract_youtube_video_id(result)
+                    if confirmed_id == result:
+                        try:
+                            persist_upload_confirmation(confirmed_id)
+                        except Exception:
+                            logging.exception("Valid-looking YouTube response could not be recorded safely")
+                            self._log("أعاد YouTube معرّفاً صالحاً لكن تعذر حفظ إيصال منع التكرار؛ النتيجة غير مؤكدة ولن يُعاد الرفع تلقائياً.")
+                            result = UPLOAD_RESULT_UNKNOWN
+                        else:
+                            result = confirmed_id
+                    else:
+                        self._log("أعاد upload_video نتيجة غير معروفة؛ لم تُعتبر نجاحاً ولم يُسجّل الفيديو كمرفوع.")
+                        result = UPLOAD_RESULT_UNKNOWN
+                self._uiq.put(("quota", {"used": ctx["quota"].used, "limit": ctx["quota"].daily_limit}))
+                if result == "CHANNEL_LIMIT_ERROR":
+                    ctx["channel_limit_reached"] = True
+                    failed_q = remove_queue_item(failed_q, item["id"])
+                    remove_thumbnail_preview(thumbnail_base_path, thumbnail_path)
+                    self._cleanup_file(video_data, branded_path)
+                    self._handle_failure(failed_q, seen_ids, item, "وصلت القناة إلى حد الرفع اليومي", settings, count_attempt=False)
+                    self._requeue_unprocessed(failed_q, process_list[index:])
+                    self._log("أُوقفت الدورة لحماية الحصة؛ أعد التشغيل بعد إعادة ضبط حد القناة في YouTube.\n")
+                    break
+                if result == "QUOTA_ERROR":
+                    ctx["quota"].mark_exhausted()
+                    failed_q = remove_queue_item(failed_q, item["id"])
+                    self._uiq.put(("quota", {"used": ctx["quota"].used, "limit": ctx["quota"].daily_limit}))
+                    remove_thumbnail_preview(thumbnail_base_path, thumbnail_path)
+                    self._cleanup_file(video_data, branded_path)
+                    self._handle_failure(failed_q, seen_ids, item, "رفض الحصة", settings, count_attempt=False)
+                    if watch_mode:
+                        if not self._wait_for_quota_reset(ctx["quota"]):
+                            # طُلب الإيقاف أثناء انتظار التصفير: أعد باقي القائمة
+                            # واخرج بدل متابعة العنصر التالي.
+                            self._requeue_unprocessed(failed_q, process_list[index:])
+                            break
+                    else:
+                        self._requeue_unprocessed(failed_q, process_list[index:])
+                        break
                     continue
 
-            if settings.get("ai_enabled") and settings.get("local_transcription_enabled"):
-                try:
-                    transcript = transcribe_video_file(
-                        video_data.get("file", ""),
-                        settings.get("transcription_model", "base"),
-                        self._log,
-                        self._stop,
-                    )
-                    if transcript:
-                        video_data["transcript"] = transcript
-                except TranscriptionCancelled:
-                    self._log("أُوقف التفريغ المحلي بناءً على طلب المستخدم؛ حُفظ المقطع لإكماله لاحقاً.")
-                    self._cleanup_file(video_data)
-                    self._requeue_unprocessed(failed_q, process_list[index - 1:])
-                    save_failed_queue(failed_q)
-                    break
-                except LocalTranscriptionError as error:
-                    self._log(f"تعذر التفريغ المحلي؛ أتابع بالمعلومات المتاحة: {error}")
-            elif settings.get("local_transcription_enabled"):
-                self._log("التفريغ المحلي يحتاج تفعيل تحسين Gemini AI؛ لم يُعالج الصوت.")
-
-            # ─── تحسين الذكاء الاصطناعي (Gemini) قبل القواعد ───
-            configured_tags = settings.get("tags") or []
-            eff_tags = [configured_tags] if isinstance(configured_tags, str) else list(configured_tags)
-            # العنوان الأصلي من فيسبوك يُنقل كما هو (بعد التنظيف) ولا يعيد Gemini
-            # صياغته؛ الذكاء الاصطناعي يحسّن الوصف والوسوم فقط بطلب صريح من المشغل.
-            ai_meta = None
-            if settings.get("ai_enabled"):
-                ai_meta = self._ai_metadata(item, video_data, settings)
-                if ai_meta:
-                    if ai_meta.get("description"):
-                        video_data["desc"] = ai_meta["description"]
-                    for t in ai_meta.get("tags", []):
-                        if t not in eff_tags:
-                            eff_tags.append(t)
-            eff_tags = normalize_youtube_tags(eff_tags, self._log)
-
-            # ─── تحسين العنوان وبناء الوصف ───
-            if settings["title_optimize"] and not preserve_facebook_title:
-                # عنوان النموذج يُستخدم فقط عندما أوقف المشغّل حماية عنوان
-                # المصدر صراحةً؛ وكان يُولَّد ثم يُهمل تماماً قبل ذلك.
-                ai_title = normalize_generated_title(
-                    str((ai_meta or {}).get("title") or "")
-                )
-                if ai_title and not is_generic_title(ai_title):
-                    video_data["title"] = ai_title
-                else:
-                    video_data["title"] = optimize_title(
-                        video_data["title"], item.get("page", ""),
-                        duration=video_data.get("duration", 0),
-                        prefix=settings["title_prefix"], suffix=settings["title_suffix"],
-                        auto_shorts=settings["auto_shorts"],
-                        remove_hashtags=settings["remove_tags"])
-            source_names = list(video_data.get("source_names") or [])
-            if item.get("page"):
-                source_names.insert(0, item["page"])
-            video_data["title"] = _prepare_facebook_title(
-                video_data.get("title", ""),
-                source_names,
-                settings["remove_tags"],
-                settings.get("omit_source_page_name", True),
-                preserve_facebook_title,
-            )
-            video_data["preserve_facebook_title"] = preserve_facebook_title
-            if is_generic_title(video_data["title"]):
-                # اسم صفحة فقط -> مسار التنظيف ينتج «مقطع فيديو»؛ رفعها يعني
-                # فيديو بلا عنوان حقيقي على YouTube.
-                placeholder_message = (
-                    "عنوان المصدر بعد التنظيف عام أو اسم صفحة فقط؛ لن يُرفع عنوان بديل "
-                    "مثل «مقطع فيديو»."
-                )
-                if not settings.get("review_before_upload", False):
-                    self._log(placeholder_message + " أُعيد العنصر لتراجع عنوانه يدوياً.")
-                    self._cleanup_file(video_data)
-                    failed_q = upsert_queue_item(failed_q, {
+                if result == "DRY_RUN":
+                    dry_count += 1
+                    if item.get("retry"):
+                        self._requeue_unprocessed(failed_q, [item])
+                    remove_thumbnail_preview(thumbnail_base_path, thumbnail_path)
+                    self._cleanup_file(video_data, branded_path)
+                    append_history({"source_id": item["id"], "url": item["url"],
+                                    "page": item.get("page", ""), "title": video_data["title"],
+                                    "status": "dry_run", "error": "وضع المحاكاة — لم يُرفع"})
+                elif result in {"INVALID_TITLE", "INVALID_DESCRIPTION", "INVALID_TAGS"}:
+                    fail_count += 1
+                    remove_thumbnail_preview(thumbnail_base_path, thumbnail_path)
+                    self._cleanup_file(video_data, branded_path)
+                    failure_status, failure_text = {
+                        "INVALID_TITLE": ("invalid_title", "راجع العنوان النهائي واختصره أو صحح محتواه."),
+                        "INVALID_DESCRIPTION": ("invalid_description", "اختصر الوصف إلى حد YouTube ثم أعد مراجعته."),
+                        "INVALID_TAGS": ("invalid_tags", "راجع الوسوم واجعلها ضمن حد YouTube."),
+                    }[result]
+                    failed_q = upsert_queue_item(remove_queue_item(failed_q, item["id"]), {
                         **item,
-                        "last_error": "facebook_title_missing",
-                        "upload_title": "",
+                        "last_error": failure_status,
+                        "failed_at": item.get("failed_at") or time.time(),
+                        "upload_error": failure_text,
                     })
                     save_failed_queue(failed_q)
                     append_history({
                         "source_id": item["id"], "url": item["url"],
-                        "page": item.get("page", ""), "title": "",
-                        "status": "facebook_title_missing", "error": placeholder_message,
+                        "page": item.get("page", ""), "title": video_data.get("title", ""),
+                        "status": failure_status,
+                        "error": f"{failure_text} لم يُرسل طلب YouTube.",
                     })
+                    self._log(f"{failure_text} حُفظ العنصر للمراجعة ولم يُرسل إلى YouTube.")
+                elif result == "CONTENT_SAFETY_BLOCKED":
                     fail_count += 1
-                    continue
-                self._log(placeholder_message + " أدخل عنواناً واضحاً في نافذة المراجعة.")
-                video_data["title"] = ""
-                video_data["title_missing"] = True
-            self._log(f"العنوان النهائي: {video_data['title'][:60]}")
-            source_page = video_data.get("source_page") or item.get("page", "")
-            source_url = video_data.get("source_url") or item.get("url", "")
-            video_data["desc"] = ensure_source_attribution(
-                video_data.get("desc", ""), source_page, source_url
-            )
-            video_data["desc"] = build_description(
-                video_data["desc"], settings["extra_description"],
-                video_data["title"], eff_tags,
-                auto_hashtags=settings["auto_hashtags"],
-                credit_line=settings["credit_line"])
-
-            # ─── تركيب الشعار ───
-            branded_path = None
-            if settings["logo_enabled"]:
-                branded_path = apply_logo_overlay(
-                    video_data["file"], settings["logo_path"],
-                    position_name=settings["logo_position"],
-                    scale_pct=settings["logo_scale"],
-                    opacity=settings["logo_opacity"],
-                    cover_old=settings["logo_cover_old"],
-                    plate=settings.get("logo_plate", True),
-                    landscape_cover_width_pct=settings["logo_cover_width"],
-                    secondary_enabled=settings.get("logo_secondary_enabled", False),
-                    secondary_cover_old=settings.get("logo_secondary_cover_old", True),
-                    log_cb=self._log,
-                    hw_encode=settings.get("logo_hw_encode", True))
-                if branded_path:
-                    video_data["original_file"] = video_data["file"]
-                    video_data["file"] = branded_path
-                else:
-                    self._log("تعذر تجهيز بطاقة الشعار؛ أُجّل المقطع ولن يُرفع بلا شعار.")
-                    fail_count += 1
-                    self._cleanup_file(video_data)
-                    failed_q.append({
-                        "id": item["id"], "url": item["url"],
-                        "page": item.get("page", ""),
-                        "attempts": item.get("attempts", 0),
-                        "last_error": "تعذر تركيب بطاقة الشعار",
-                    })
-                    self._requeue_unprocessed(failed_q, process_list[index:])
-                    break
-
-            # ─── تنظيف المقطع: faststart + إزالة البيانات الوصفية المسرّبة (v4.9) ───
-            cleaned = finalize_video(video_data["file"], self._log)
-            if cleaned and cleaned != video_data["file"]:
-                video_data["original_file"] = video_data.get("original_file") or video_data["file"]
-                video_data["file"] = cleaned
-
-            # ─── حصة الرفع مشتركة بين كل الحسابات المرتبطة بمشروع API ───
-            if not settings.get("dry_run") and not ctx["quota"].can_afford():
-                if watch_mode:
-                    if not self._wait_for_quota_reset(ctx["quota"]):
-                        # طُلب الإيقاف أثناء انتظار التصفير: لا مراجعة محتوى
-                        # (قد تستغرق ساعة ونصف) ولا رفع؛ أعد العنصر وباقي
-                        # القائمة ثم اخرج من الدورة.
-                        self._cleanup_file(video_data, branded_path)
-                        self._requeue_unprocessed(failed_q, process_list[index - 1:])
-                        break
-                else:
-                    self._log("اكتمل حد الرفع اليومي — أُوقف التشغيل اليدوي. فعّل المراقبة للاستئناف بعد إعادة الضبط.")
-                    self._cleanup_file(video_data, branded_path)
-                    self._requeue_unprocessed(failed_q, process_list[index - 1:])
-                    break
-
-            if settings.get("content_review_enabled"):
-                review_report, review_status = run_policy_review(
-                    video_data, eff_tags, settings, self._log
-                )
-                if isinstance(review_report, dict):
-                    video_data["content_safety_review"] = review_report
-                else:
-                    video_data.pop("content_safety_review", None)
-                dry_run_review = settings.get("dry_run") and review_status == "dry_run_skipped"
-                review_passed = review_status == "clear" and isinstance(review_report, dict)
-                if not review_passed and not dry_run_review:
-                    fail_count += 1
+                    remove_thumbnail_preview(thumbnail_base_path, thumbnail_path)
                     self._cleanup_file(video_data, branded_path)
                     failed_q.append({
                         "id": item["id"], "url": item["url"],
@@ -7973,474 +8373,148 @@ class App:
                         "source_id": item["id"], "url": item["url"],
                         "page": item.get("page", ""), "title": video_data.get("title", ""),
                         "status": "content_safety_review_required",
-                        "content_review_status": review_status,
-                        "error": "لم يكتمل فحص سياسة المحتوى أو لم يجتز المراجعة.",
+                        "error": "تغيّر الملف أو بيانات النشر بعد المراجعة النهائية.",
                     })
-                    self._log("لم يُرفع الفيديو؛ أصلح سبب إيقاف بوابة الأمان ثم أعد فحصه.")
-                    continue
-
-            thumbnail_base_path = None
-            thumbnail_path = None
-            review_before_upload = bool(settings.get("review_before_upload", False))
-            if settings.get("thumbnail_enabled", True):
-                if review_before_upload:
-                    thumbnail_base_path, thumbnail_path = create_thumbnail_preview(
-                        video_data["file"], video_data["title"], log_cb=self._log)
-                else:
-                    thumbnail_path = generate_thumbnail(
-                        video_data["file"], video_data["title"], log_cb=self._log)
-
-            def cleanup_review_thumbnail():
-                remove_thumbnail_preview(thumbnail_base_path, thumbnail_path)
-
-            item_privacy = settings.get("privacy", "private")
-            publication_approved = False
-            if review_before_upload:
-                suggested_title = str(video_data.get("title") or "")
-                if not suggested_title or video_data.get("title_missing"):
-                    # تلميح بطاقة فيسبوك غالباً عنوان حقيقي؛ عرضه أفضل من
-                    # حقل فارغ، مع رفض البدائل العامة.
-                    hint = str(item.get("title_hint") or "").strip()
-                    if hint:
-                        candidate = _prepare_facebook_title(
-                            hint, source_names, settings["remove_tags"],
-                            settings.get("omit_source_page_name", True),
-                            preserve_facebook_title,
-                        )
-                        if candidate and not is_generic_title(candidate):
-                            suggested_title = candidate
-                review_payload = {
-                    "title": suggested_title,
-                    "description": video_data.get("desc", ""),
-                    "title_missing": bool(video_data.get("title_missing")),
-                    "privacy": item_privacy,
-                    "duration": video_data.get("duration", 0),
-                    "page": item.get("page", ""),
-                    "scheduled": bool(settings.get("schedule_enabled")),
-                    "thumbnail_path": thumbnail_path,
-                    "thumbnail_base_path": thumbnail_base_path,
-                    "tags": list(eff_tags),
-                    "duplicate_matches": video_data.get("duplicate_matches", []),
-                    "channel_index_warning": channel_index_warning,
-                    "rights_record": rights_record,
-                    "rights_manifest_warning": rights_manifest_warning,
-                    "source_url": item.get("url", ""),
-                    "content_review_enabled": bool(settings.get("content_review_enabled")),
-                    "dry_run": bool(settings.get("dry_run")),
-                    "content_safety_review": video_data.get("content_safety_review"),
-                }
-                try:
-                    decision = wait_for_review_decision(self._uiq, self._stop, review_payload)
-                except Exception:
-                    cleanup_review_thumbnail()
-                    raise
-
-                action = decision.get("action")
-                if action == "approve":
-                    # ما يكتبه المشغّل ويوافق عليه هو العنوان النهائي. تمريره
-                    # مرة أخرى على مسار التحسين كان يحذف اسم الصفحة/كلمات
-                    # الحشو من عنوان مقصود، وقد يعيده إلى «مقطع فيديو».
-                    video_data["title"] = str(decision.get("title", "")).strip()
-                    # لا نعيد تنظيف العنوان بعد أن وافق عليه المشغّل. يرفض
-                    # upload_video المحارف غير الصالحة بدلاً من تغيير العنوان بصمت.
-                    video_data["preserve_facebook_title"] = True
-                    video_data["title_missing"] = False
-                    video_data["desc"] = ensure_source_attribution(
-                        decision["description"], source_page, source_url
-                    )
-                    item_privacy = (
-                        "private" if settings.get("schedule_enabled")
-                        else decision.get("privacy", item_privacy)
-                    )
-                    if "thumbnail_path" in decision:
-                        thumbnail_path = decision["thumbnail_path"]
-                    approved_rights = decision.get("rights_record") or rights_record
-                    rights_errors = rights_record_errors(approved_rights, bool(duplicate_matches))
-                    if rights_errors:
-                        cleanup_review_thumbnail()
-                        self._cleanup_file(video_data, branded_path)
-                        failed_q.append({
-                            "id": item["id"], "url": item["url"],
-                            "page": item.get("page", ""),
-                            "attempts": item.get("attempts", 0),
-                            "last_error": "rights_review_required",
-                        })
-                        append_history({"source_id": item["id"], "url": item["url"],
-                                        "page": item.get("page", ""), "title": video_data.get("title", ""),
-                                        "status": "rights_review_required", "error": " | ".join(rights_errors)})
-                        self._log("لم يُرفع الفيديو: بيانات الحقوق أو الإضافة الأصلية غير مكتملة.")
-                        continue
-                    try:
-                        save_rights_record(item["id"], approved_rights, rights_manifest_path)
-                    except Exception as error:
-                        logging.exception("تعذر حفظ سجل الحقوق قبل الرفع")
-                        cleanup_review_thumbnail()
-                        self._cleanup_file(video_data, branded_path)
+                    self._log("رفض فحص المطابقة الأخير الرفع؛ عُلّق العنصر لإعادة المراجعة.")
+                elif result == "PUBLICATION_APPROVAL_REQUIRED":
+                    fail_count += 1
+                    remove_thumbnail_preview(thumbnail_base_path, thumbnail_path)
+                    self._cleanup_file(video_data, branded_path)
+                    failed_q.append({
+                        "id": item["id"], "url": item["url"],
+                        "page": item.get("page", ""),
+                        "attempts": item.get("attempts", 0),
+                        "last_error": "publication_approval_required",
+                    })
+                    append_history({
+                        "source_id": item["id"], "url": item["url"],
+                        "page": item.get("page", ""), "title": video_data.get("title", ""),
+                        "status": "publication_approval_required",
+                    })
+                    self._log("أُوقف النشر العام أو المجدول؛ يلزم اعتماد بشري أو تفعيل السماح الآلي صراحةً.")
+                elif result == UPLOAD_NOT_STARTED:
+                    remove_thumbnail_preview(thumbnail_base_path, thumbnail_path)
+                    self._cleanup_file(video_data, branded_path)
+                    if self._stop.is_set():
                         self._requeue_unprocessed(failed_q, process_list[index - 1:])
-                        self._log(f"لم يُرفع الفيديو لأن سجل الحقوق لم يُحفظ بأمان: {error}")
+                        self._log("أُوقف التشغيل قبل إرسال طلب الرفع؛ حُفظ العنصر للدورة التالية دون احتساب محاولة فاشلة.")
                         break
-                    rights_record = approved_rights
-                    self._log("تمت مراجعة الفيديو وحقوقه وحفظ سجل الحقوق قبل الرفع.")
-                    if settings.get("content_review_enabled") and not settings.get("dry_run"):
-                        final_caption = build_review_caption(video_data.get("desc", ""), eff_tags)
-                        review_passed, review_status = validate_content_review(
-                            video_data.get("content_safety_review"),
-                            video_data.get("file", ""),
-                            video_data.get("title", ""),
-                            final_caption,
-                        )
-                        if not review_passed:
-                            review_report, review_status = run_policy_review(
-                                video_data, eff_tags, settings, self._log
-                            )
-                            if isinstance(review_report, dict):
-                                video_data["content_safety_review"] = review_report
-                            else:
-                                video_data.pop("content_safety_review", None)
-                            review_passed = review_status == "clear" and isinstance(review_report, dict)
-                        if not review_passed:
-                            cleanup_review_thumbnail()
-                            self._cleanup_file(video_data, branded_path)
-                            fail_count += 1
-                            failed_q.append({
-                                "id": item["id"], "url": item["url"],
-                                "page": item.get("page", ""),
-                                "attempts": item.get("attempts", 0),
-                                "last_error": "content_safety_review_required",
-                            })
-                            append_history({
-                                "source_id": item["id"], "url": item["url"],
-                                "page": item.get("page", ""), "title": video_data.get("title", ""),
-                                "status": "content_safety_review_required",
-                                "content_review_status": review_status,
-                                "error": "لم يجتز العنوان أو الوصف النهائي مراجعة سياسة المحتوى.",
-                            })
-                            self._log("أُوقف الرفع بعد تعديل البيانات؛ يلزم تقرير جديد مطابق للمحتوى النهائي.")
-                            continue
-                    publication_approved = True
-                elif action == "skip":
-                    cleanup_review_thumbnail()
-                    self._cleanup_file(video_data, branded_path)
-                    save_seen_id(item["id"])
-                    seen_ids.add(item["id"])
-                    append_history({"source_id": item["id"], "url": item["url"],
-                                    "page": item.get("page", ""), "title": video_data.get("title", ""),
-                                    "status": "skipped_manual", "error": "تخطّاه المستخدم في المراجعة"})
-                    self._log("تخطّى المستخدم هذا الفيديو؛ لن يُرفع ولن يُعاد في الدورة التالية.")
-                    self._uiq.put(("progress", int((index / total) * 100)))
-                    continue
-                else:
-                    cleanup_review_thumbnail()
-                    self._cleanup_file(video_data, branded_path)
-                    self._requeue_unprocessed(failed_q, process_list[index - 1:])
-                    self._log("أُوقف الرفع قبل النشر؛ أُعيد العنصر إلى قائمة الانتظار.")
-                    break
-
-            publish_at = None
-            if settings["schedule_enabled"]:
-                publish_at = next_publish_time(settings["min_delay"], settings["max_delay"])
-                self._log(f"مجدول للنشر: {publish_at.astimezone(timezone.utc).strftime('%Y-%m-%d %H:%M')} UTC")
-
-            self._log(f"رفع [{ctx['account']}]: {video_data['title'][:40]}...")
-            playlist_id = resolve_playlist_id(item, pages, settings)
-            upload_receipt_recorded = False
-            upload_receipt_video_id = ""
-            if settings.get("dry_run"):
-                self._log("DRY-RUN: توقف قبل رفع الفيديو — لن تُحتسب حصة ولن يُسجّل كمرفوع.")
-                result = "DRY_RUN"
-            else:
-                def persist_upload_intent():
-                    nonlocal failed_q
-                    entry = {
-                        **item,
-                        "upload_title": video_data.get("title", ""),
-                        "upload_account": ctx.get("account", ""),
-                        "upload_privacy": "private" if publish_at else item_privacy,
-                        "scheduled_for": publish_at.isoformat() if publish_at else "",
-                    }
-                    failed_q = begin_upload_attempt(failed_q, entry)
-                    save_failed_queue(failed_q)
-
-                def persist_upload_confirmation(youtube_video_id):
-                    nonlocal failed_q, upload_receipt_recorded, upload_receipt_video_id
-                    persist_upload_receipt(
-                        item["id"], youtube_video_id,
-                        account=ctx.get("account", ""), url=item["url"],
-                        page=item.get("page", ""), title=video_data.get("title", ""),
-                    )
-                    upload_receipt_recorded = True
-                    upload_receipt_video_id = youtube_video_id
-                    uploaded_ids.add(item["id"])
-                    try:
-                        save_uploaded_id(item["id"])
-                    except (OSError, RuntimeError, ValueError):
-                        logging.exception("YouTube upload receipt saved; legacy uploaded-id sync failed")
-                    history_saved = append_history({
+                    fail_count += 1
+                    failed_q = remove_queue_item(failed_q, item["id"])
+                    self._handle_failure(failed_q, seen_ids, item, "لم يبدأ طلب الرفع", settings)
+                    append_history({
                         "source_id": item["id"], "url": item["url"],
                         "page": item.get("page", ""), "title": video_data.get("title", ""),
                         "account": ctx.get("account", ""),
-                        "caption": _source_caption_for_history(item, video_data),
-                        "youtube_id": youtube_video_id, "status": "uploaded",
+                        "status": UPLOAD_NOT_STARTED,
                     })
-                    if not history_saved:
-                        self._log("تأكد الرفع وحُفظ إيصال منع التكرار؛ تعذر تحديث history.jsonl فقط.")
-                    failed_q = remove_queue_item(failed_q, item["id"])
-                    try:
-                        save_failed_queue(failed_q)
-                    except (OSError, RuntimeError, ValueError):
-                        logging.exception("YouTube upload receipt saved; queue cleanup will be recovered on next cycle")
-                        self._log("تأكد الرفع وحُفظ الإيصال؛ تعذر تنظيف القائمة محلياً، وسيُسترد ذلك من الإيصال في الدورة التالية.")
-
-                try:
-                    result = upload_video(
-                        ctx["yt"], video_data, item_privacy, playlist_id,
-                        eff_tags, settings["category"], publish_at, self._log,
-                        quota_manager=ctx["quota"],
-                        content_review_required=bool(settings.get("content_review_enabled")),
-                        publication_approved=publication_approved,
-                        allow_public_automation=bool(settings.get("allow_public_automation")),
-                        before_upload=persist_upload_intent,
-                        on_confirmed=persist_upload_confirmation,
-                        stop_event=self._stop,
-                    )
-                except Exception:
+                    self._log("لم يبدأ إرسال الفيديو؛ أُعيد إلى قائمة المحاولة الآمنة.")
+                elif result == UPLOAD_RESULT_UNKNOWN:
+                    fail_count += 1
                     remove_thumbnail_preview(thumbnail_base_path, thumbnail_path)
                     self._cleanup_file(video_data, branded_path)
-                    raise
-            known_results = {
-                "CHANNEL_LIMIT_ERROR", "QUOTA_ERROR", "DRY_RUN",
-                "INVALID_TITLE", "INVALID_DESCRIPTION", "INVALID_TAGS",
-                "CONTENT_SAFETY_BLOCKED", "PUBLICATION_APPROVAL_REQUIRED",
-                UPLOAD_NOT_STARTED, UPLOAD_RESULT_UNKNOWN, UPLOAD_REJECTED,
-            }
-            if upload_receipt_recorded and result != UPLOAD_REJECTED:
-                result = upload_receipt_video_id
-            elif result is None or result is False:
-                result = UPLOAD_NOT_STARTED
-            elif not isinstance(result, str):
-                result = UPLOAD_RESULT_UNKNOWN
-            elif result not in known_results:
-                confirmed_id = extract_youtube_video_id(result)
-                if confirmed_id == result:
+                    if not any(entry.get("id") == item["id"] for entry in failed_q):
+                        failed_q = begin_upload_attempt(failed_q, {
+                            **item,
+                            "upload_title": video_data.get("title", ""),
+                            "upload_account": ctx.get("account", ""),
+                        })
                     try:
-                        persist_upload_confirmation(confirmed_id)
+                        failed_q = mark_upload_result_unknown(
+                            failed_q,
+                            item["id"],
+                            "تعذّر تأكيد نتيجة جلسة الرفع بعد انقطاع الاتصال.",
+                        )
                     except Exception:
-                        logging.exception("Valid-looking YouTube response could not be recorded safely")
-                        self._log("أعاد YouTube معرّفاً صالحاً لكن تعذر حفظ إيصال منع التكرار؛ النتيجة غير مؤكدة ولن يُعاد الرفع تلقائياً.")
-                        result = UPLOAD_RESULT_UNKNOWN
-                    else:
-                        result = confirmed_id
-                else:
-                    self._log("أعاد upload_video نتيجة غير معروفة؛ لم تُعتبر نجاحاً ولم يُسجّل الفيديو كمرفوع.")
-                    result = UPLOAD_RESULT_UNKNOWN
-            self._uiq.put(("quota", {"used": ctx["quota"].used, "limit": ctx["quota"].daily_limit}))
-            if result == "CHANNEL_LIMIT_ERROR":
-                ctx["channel_limit_reached"] = True
-                failed_q = remove_queue_item(failed_q, item["id"])
-                remove_thumbnail_preview(thumbnail_base_path, thumbnail_path)
-                self._cleanup_file(video_data, branded_path)
-                self._handle_failure(failed_q, seen_ids, item, "وصلت القناة إلى حد الرفع اليومي", settings, count_attempt=False)
-                self._requeue_unprocessed(failed_q, process_list[index:])
-                self._log("أُوقفت الدورة لحماية الحصة؛ أعد التشغيل بعد إعادة ضبط حد القناة في YouTube.\n")
-                break
-            if result == "QUOTA_ERROR":
-                ctx["quota"].mark_exhausted()
-                failed_q = remove_queue_item(failed_q, item["id"])
-                self._uiq.put(("quota", {"used": ctx["quota"].used, "limit": ctx["quota"].daily_limit}))
-                remove_thumbnail_preview(thumbnail_base_path, thumbnail_path)
-                self._cleanup_file(video_data, branded_path)
-                self._handle_failure(failed_q, seen_ids, item, "رفض الحصة", settings, count_attempt=False)
-                if watch_mode:
-                    if not self._wait_for_quota_reset(ctx["quota"]):
-                        # طُلب الإيقاف أثناء انتظار التصفير: أعد باقي القائمة
-                        # واخرج بدل متابعة العنصر التالي.
-                        self._requeue_unprocessed(failed_q, process_list[index:])
-                        break
-                else:
-                    self._requeue_unprocessed(failed_q, process_list[index:])
-                    break
-                continue
-
-            if result == "DRY_RUN":
-                dry_count += 1
-                remove_thumbnail_preview(thumbnail_base_path, thumbnail_path)
-                self._cleanup_file(video_data, branded_path)
-                append_history({"source_id": item["id"], "url": item["url"],
-                                "page": item.get("page", ""), "title": video_data["title"],
-                                "status": "dry_run", "error": "وضع المحاكاة — لم يُرفع"})
-            elif result in {"INVALID_TITLE", "INVALID_DESCRIPTION", "INVALID_TAGS"}:
-                fail_count += 1
-                remove_thumbnail_preview(thumbnail_base_path, thumbnail_path)
-                self._cleanup_file(video_data, branded_path)
-                failure_status, failure_text = {
-                    "INVALID_TITLE": ("invalid_title", "راجع العنوان النهائي واختصره أو صحح محتواه."),
-                    "INVALID_DESCRIPTION": ("invalid_description", "اختصر الوصف إلى حد YouTube ثم أعد مراجعته."),
-                    "INVALID_TAGS": ("invalid_tags", "راجع الوسوم واجعلها ضمن حد YouTube."),
-                }[result]
-                failed_q = upsert_queue_item(remove_queue_item(failed_q, item["id"]), {
-                    **item,
-                    "last_error": failure_status,
-                    "failed_at": item.get("failed_at") or time.time(),
-                    "upload_error": failure_text,
-                })
-                save_failed_queue(failed_q)
-                append_history({
-                    "source_id": item["id"], "url": item["url"],
-                    "page": item.get("page", ""), "title": video_data.get("title", ""),
-                    "status": failure_status,
-                    "error": f"{failure_text} لم يُرسل طلب YouTube.",
-                })
-                self._log(f"{failure_text} حُفظ العنصر للمراجعة ولم يُرسل إلى YouTube.")
-            elif result == "CONTENT_SAFETY_BLOCKED":
-                fail_count += 1
-                remove_thumbnail_preview(thumbnail_base_path, thumbnail_path)
-                self._cleanup_file(video_data, branded_path)
-                failed_q.append({
-                    "id": item["id"], "url": item["url"],
-                    "page": item.get("page", ""),
-                    "attempts": item.get("attempts", 0),
-                    "last_error": "content_safety_review_required",
-                })
-                append_history({
-                    "source_id": item["id"], "url": item["url"],
-                    "page": item.get("page", ""), "title": video_data.get("title", ""),
-                    "status": "content_safety_review_required",
-                    "error": "تغيّر الملف أو بيانات النشر بعد المراجعة النهائية.",
-                })
-                self._log("رفض فحص المطابقة الأخير الرفع؛ عُلّق العنصر لإعادة المراجعة.")
-            elif result == "PUBLICATION_APPROVAL_REQUIRED":
-                fail_count += 1
-                remove_thumbnail_preview(thumbnail_base_path, thumbnail_path)
-                self._cleanup_file(video_data, branded_path)
-                failed_q.append({
-                    "id": item["id"], "url": item["url"],
-                    "page": item.get("page", ""),
-                    "attempts": item.get("attempts", 0),
-                    "last_error": "publication_approval_required",
-                })
-                append_history({
-                    "source_id": item["id"], "url": item["url"],
-                    "page": item.get("page", ""), "title": video_data.get("title", ""),
-                    "status": "publication_approval_required",
-                })
-                self._log("أُوقف النشر العام أو المجدول؛ يلزم اعتماد بشري أو تفعيل السماح الآلي صراحةً.")
-            elif result == UPLOAD_NOT_STARTED:
-                remove_thumbnail_preview(thumbnail_base_path, thumbnail_path)
-                self._cleanup_file(video_data, branded_path)
-                if self._stop.is_set():
-                    self._requeue_unprocessed(failed_q, process_list[index - 1:])
-                    self._log("أُوقف التشغيل قبل إرسال طلب الرفع؛ حُفظ العنصر للدورة التالية دون احتساب محاولة فاشلة.")
-                    break
-                fail_count += 1
-                failed_q = remove_queue_item(failed_q, item["id"])
-                self._handle_failure(failed_q, seen_ids, item, "لم يبدأ طلب الرفع", settings)
-                append_history({
-                    "source_id": item["id"], "url": item["url"],
-                    "page": item.get("page", ""), "title": video_data.get("title", ""),
-                    "account": ctx.get("account", ""),
-                    "status": UPLOAD_NOT_STARTED,
-                })
-                self._log("لم يبدأ إرسال الفيديو؛ أُعيد إلى قائمة المحاولة الآمنة.")
-            elif result == UPLOAD_RESULT_UNKNOWN:
-                fail_count += 1
-                remove_thumbnail_preview(thumbnail_base_path, thumbnail_path)
-                self._cleanup_file(video_data, branded_path)
-                if not any(entry.get("id") == item["id"] for entry in failed_q):
-                    failed_q = begin_upload_attempt(failed_q, {
-                        **item,
-                        "upload_title": video_data.get("title", ""),
-                        "upload_account": ctx.get("account", ""),
+                        logging.exception("تعذر تعليم نتيجة الرفع كغير مؤكدة")
+                        failed_q = upsert_queue_item(failed_q, {
+                            **item,
+                            "last_error": UPLOAD_RESULT_UNKNOWN,
+                            "unknown_since": time.time(),
+                            "upload_title": video_data.get("title", ""),
+                            "upload_account": ctx.get("account", ""),
+                        })
+                    save_failed_queue(failed_q)
+                    append_history({
+                        "source_id": item["id"], "url": item["url"],
+                        "page": item.get("page", ""), "title": video_data.get("title", ""),
+                        "account": ctx.get("account", ""),
+                        "status": UPLOAD_RESULT_UNKNOWN,
+                        "error": "تحقق من YouTube Studio قبل اعتماد إعادة المحاولة.",
                     })
-                try:
-                    failed_q = mark_upload_result_unknown(
-                        failed_q,
-                        item["id"],
-                        "تعذّر تأكيد نتيجة جلسة الرفع بعد انقطاع الاتصال.",
-                    )
-                except Exception:
-                    logging.exception("تعذر تعليم نتيجة الرفع كغير مؤكدة")
-                    failed_q = upsert_queue_item(failed_q, {
-                        **item,
-                        "last_error": UPLOAD_RESULT_UNKNOWN,
-                        "unknown_since": time.time(),
-                        "upload_title": video_data.get("title", ""),
-                        "upload_account": ctx.get("account", ""),
-                    })
-                save_failed_queue(failed_q)
-                append_history({
-                    "source_id": item["id"], "url": item["url"],
-                    "page": item.get("page", ""), "title": video_data.get("title", ""),
-                    "account": ctx.get("account", ""),
-                    "status": UPLOAD_RESULT_UNKNOWN,
-                    "error": "تحقق من YouTube Studio قبل اعتماد إعادة المحاولة.",
-                })
-                self._log("نتيجة الرفع غير مؤكدة؛ أُوقفت الإعادة الآلية وسُجّل العنصر للمطابقة اليدوية منعاً لرفع نسخة مكررة.")
-            elif result == UPLOAD_REJECTED:
-                fail_count += 1
-                remove_thumbnail_preview(thumbnail_base_path, thumbnail_path)
-                self._cleanup_file(video_data, branded_path)
-                failed_q = upsert_queue_item(remove_queue_item(failed_q, item["id"]), {
-                    **item,
-                    "last_error": UPLOAD_REJECTED,
-                    "failed_at": item.get("failed_at") or time.time(),
-                    "upload_error": "رفض YouTube الطلب؛ أصلح سبب الرفض قبل تحرير العنصر.",
-                    "upload_title": video_data.get("title", ""),
-                    "upload_account": ctx.get("account", ""),
-                })
-                save_failed_queue(failed_q)
-                append_history({
-                    "source_id": item["id"], "url": item["url"],
-                    "page": item.get("page", ""), "title": video_data.get("title", ""),
-                    "account": ctx.get("account", ""),
-                    "status": UPLOAD_REJECTED,
-                    "error": "رفض YouTube الطلب؛ لن يُعاد تلقائياً.",
-                })
-                self._log("رفض YouTube الطلب؛ لم يُسجّل كمرفوع ولم يُعد تلقائياً. أصلح سبب الرفض ثم حرّر العنصر يدوياً.")
-
-            elif result:
-                self._uiq.put(("quota", {"used": ctx["quota"].used, "limit": ctx["quota"].daily_limit}))
-                if item["id"] not in uploaded_ids:
-                    save_uploaded_id(item["id"])
-                    uploaded_ids.add(item["id"])
-                failed_q = remove_queue_item(failed_q, item["id"])
-                up_count += 1
-                bump_daily_uploads(self.stats)
-                remember_content(
-                    video_data["title"], video_data.get("source_sha256"),
-                    video_data.get("frame_fingerprint"), result, video_data.get("duration")
-                )
-                if not upload_receipt_recorded:
-                    append_history({"source_id": item["id"], "url": item["url"],
-                                    "page": item.get("page", ""), "title": video_data["title"],
-                                    "account": ctx["account"],
-                                    "caption": _source_caption_for_history(item, video_data),
-                                    "youtube_id": result, "status": "uploaded"})
-                send_telegram(settings,
-                              f"رُفع فيديو جديد إلى قناتك\n{video_data['title']}\nhttps://youtu.be/{result}",
-                              self._log)
-                if settings.get("thumbnail_enabled", True) and thumbnail_path:
-                    try:
-                        upload_thumbnail(ctx["yt"], result, thumbnail_path, self._log)
-                    except Exception as error:
-                        logging.warning("تعذر رفع الصورة المصغرة الاختيارية: %s", error)
-                        self._log("تعذر رفع الصورة المصغرة؛ اكتمل رفع الفيديو.")
-                remove_thumbnail_preview(thumbnail_base_path, thumbnail_path)
-                if settings.get("shorts_cut_enabled") and not settings.get("dry_run") and not self._stop.is_set():
-                    self._make_shorts_from(
-                        ctx, settings, item, video_data, uploaded_ids, publish_at=publish_at
-                    )
-                if settings["delete_after_upload"]:
+                    self._log("نتيجة الرفع غير مؤكدة؛ أُوقفت الإعادة الآلية وسُجّل العنصر للمطابقة اليدوية منعاً لرفع نسخة مكررة.")
+                elif result == UPLOAD_REJECTED:
+                    fail_count += 1
+                    remove_thumbnail_preview(thumbnail_base_path, thumbnail_path)
                     self._cleanup_file(video_data, branded_path)
-            else:
+                    failed_q = upsert_queue_item(remove_queue_item(failed_q, item["id"]), {
+                        **item,
+                        "last_error": UPLOAD_REJECTED,
+                        "failed_at": item.get("failed_at") or time.time(),
+                        "upload_error": "رفض YouTube الطلب؛ أصلح سبب الرفض قبل تحرير العنصر.",
+                        "upload_title": video_data.get("title", ""),
+                        "upload_account": ctx.get("account", ""),
+                    })
+                    save_failed_queue(failed_q)
+                    append_history({
+                        "source_id": item["id"], "url": item["url"],
+                        "page": item.get("page", ""), "title": video_data.get("title", ""),
+                        "account": ctx.get("account", ""),
+                        "status": UPLOAD_REJECTED,
+                        "error": "رفض YouTube الطلب؛ لن يُعاد تلقائياً.",
+                    })
+                    self._log("رفض YouTube الطلب؛ لم يُسجّل كمرفوع ولم يُعد تلقائياً. أصلح سبب الرفض ثم حرّر العنصر يدوياً.")
+
+                elif result:
+                    self._uiq.put(("quota", {"used": ctx["quota"].used, "limit": ctx["quota"].daily_limit}))
+                    if item["id"] not in uploaded_ids:
+                        save_uploaded_id(item["id"])
+                        uploaded_ids.add(item["id"])
+                    failed_q = remove_queue_item(failed_q, item["id"])
+                    up_count += 1
+                    bump_daily_uploads(self.stats)
+                    remember_content(
+                        video_data["title"], video_data.get("source_sha256"),
+                        video_data.get("frame_fingerprint"), result, video_data.get("duration")
+                    )
+                    if not upload_receipt_recorded:
+                        append_history({"source_id": item["id"], "url": item["url"],
+                                        "page": item.get("page", ""), "title": video_data["title"],
+                                        "account": ctx["account"],
+                                        "caption": _source_caption_for_history(item, video_data),
+                                        "youtube_id": result, "status": "uploaded"})
+                    send_telegram(settings,
+                                  f"رُفع فيديو جديد إلى قناتك\n{video_data['title']}\nhttps://youtu.be/{result}",
+                                  self._log)
+                    if settings.get("thumbnail_enabled", True) and thumbnail_path:
+                        try:
+                            upload_thumbnail(ctx["yt"], result, thumbnail_path, self._log)
+                        except Exception as error:
+                            logging.warning("تعذر رفع الصورة المصغرة الاختيارية: %s", error)
+                            self._log("تعذر رفع الصورة المصغرة؛ اكتمل رفع الفيديو.")
+                    remove_thumbnail_preview(thumbnail_base_path, thumbnail_path)
+                    if settings.get("shorts_cut_enabled") and not settings.get("dry_run") and not self._stop.is_set():
+                        self._make_shorts_from(
+                            ctx, settings, item, video_data, uploaded_ids, publish_at=publish_at
+                        )
+                    if settings["delete_after_upload"]:
+                        self._cleanup_file(video_data, branded_path)
+                else:
+                    fail_count += 1
+                    remove_thumbnail_preview(thumbnail_base_path, thumbnail_path)
+                    self._cleanup_file(video_data, branded_path)
+                    self._handle_failure(failed_q, seen_ids, item, "فشل الرفع", settings)
+
+                self._uiq.put(("progress", int((index / total) * 100)))
+                if index < total and not self._stop.is_set():
+                    self._stop.wait(settings["between_videos"])
+
+            except Exception as error:
+                logging.exception("خطأ غير متوقع أثناء معالجة عنصر؛ أُعيد الباقي للقائمة")
+                self._log(f"خطأ غير متوقع: {redact_sensitive_text(str(error))[:200]} — حُفظت العناصر المتبقية في القائمة.")
                 fail_count += 1
-                remove_thumbnail_preview(thumbnail_base_path, thumbnail_path)
-                self._cleanup_file(video_data, branded_path)
-                self._handle_failure(failed_q, seen_ids, item, "فشل الرفع", settings)
-
-            self._uiq.put(("progress", int((index / total) * 100)))
-            if index < total and not self._stop.is_set():
-                self._stop.wait(settings["between_videos"])
-
+                self._requeue_unprocessed(failed_q, process_list[index - 1:])
+                break
         save_failed_queue(failed_q)
         _alert_threshold = settings.get("queue_alert_threshold", 200)
         if _alert_threshold and len(failed_q) > _alert_threshold:
@@ -9027,6 +9101,14 @@ class App:
             self._log)
 
     def _handle_failure(self, failed_q, seen_ids, item, reason, settings, count_attempt=True, failure_details=None):
+        if settings.get("dry_run"):
+            # Dry-run must not abandon/delete pending work.
+            entry = {**item, "last_error": reason,
+                     "failed_at": item.get("failed_at") or time.time()}
+            entry.pop("retry", None)
+            failed_q[:] = upsert_queue_item(failed_q, entry)
+            save_failed_queue(failed_q)
+            return
         item["attempts"] = _non_negative_int(item.get("attempts"))
         if count_attempt:
             item["attempts"] += 1
@@ -9038,7 +9120,7 @@ class App:
                 "failure_cause": str(failure_details.cause)[:500],
                 "next_action": str(failure_details.action)[:500],
             }
-        if _non_negative_int(item.get("attempts")) >= int(settings["max_attempts"]):
+        if count_attempt and _non_negative_int(item.get("attempts")) >= int(settings["max_attempts"]):
             save_seen_id(item["id"])
             seen_ids.add(item["id"])
             # نسخة كاملة من العنصر: القالب القديم كان يمحو upload_title
@@ -9305,6 +9387,11 @@ def load_ui_values(config_path=None):
     return out
 
 def save_ui_values(values, config_path=None):
+    with _config_reload_lock:
+        return _save_ui_values_locked(values, config_path)
+
+
+def _save_ui_values_locked(values, config_path=None):
     """يتحقق من الإعدادات ثم يحفظها ذرياً مع إبقاء نسخة احتياطية محلية."""
     global config
     if config_path is None:
@@ -9383,18 +9470,18 @@ def build_cli_settings(cfg=None):
         "remove_tags": gb("SETTINGS", "REMOVE_TAGS", gb("STUDIO", "REMOVE_TAGS", False)),
         "extra_description": g("STUDIO", "EXTRA_DESCRIPTION", ""),
         "schedule_enabled": gb("STUDIO", "SCHEDULE", False),
-        "min_delay": gi("STUDIO", "SCHEDULE_MIN", 20),
-        "max_delay": gi("STUDIO", "SCHEDULE_MAX", 60),
+        "min_delay": _bounded_int(gi("STUDIO", "SCHEDULE_MIN", 20), 20, 0, 10080),
+        "max_delay": _bounded_int(gi("STUDIO", "SCHEDULE_MAX", 60), 60, 0, 10080),
         "privacy": g("SETTINGS", "PRIVACY", "private"),
         "tags": g("STUDIO", "TAGS", "Facebook,Reel,Shorts").split(","),
         "delete_after_upload": gb("SETTINGS", "DELETE_AFTER_UPLOAD", True),
-        "between_videos": gi("SETTINGS", "BETWEEN_VIDEOS", 10),
-        "interval_minutes": gi("WATCH", "INTERVAL_MINUTES", 10),
+        "between_videos": _bounded_int(gi("SETTINGS", "BETWEEN_VIDEOS", 10), 10, 0, 3600),
+        "interval_minutes": _bounded_int(gi("WATCH", "INTERVAL_MINUTES", 10), 10, 1, 1440),
         "fast_scrape": gb("WATCH", "FAST_SCRAPE", True),
         "facebook_network_preflight": gb("WATCH", "NETWORK_PREFLIGHT", True),
         "daily_upload_limit": _daily_upload_limit_from_config(cfg),
-        "max_attempts": gi("SETTINGS", "MAX_ATTEMPTS", 3),
-        "failed_max_age_days": gi("SETTINGS", "FAILED_MAX_AGE_DAYS", FAILED_QUEUE_MAX_AGE_DAYS),
+        "max_attempts": _bounded_int(gi("SETTINGS", "MAX_ATTEMPTS", 3), 3, 1, 20),
+        "failed_max_age_days": _bounded_int(gi("SETTINGS", "FAILED_MAX_AGE_DAYS", FAILED_QUEUE_MAX_AGE_DAYS), FAILED_QUEUE_MAX_AGE_DAYS, 0, 3650),
         "min_disk_gb": min_disk_gb,
         "min_disk_config_error": min_disk_config_error,
         "telegram_enabled": bool(g("STUDIO", "TELEGRAM_TOKEN", "").strip()),
@@ -9887,6 +9974,19 @@ def _record_caption(record):
     return ""
 
 
+def _history_paths(history_path=None):
+    path = str(history_path or HISTORY_FILE)
+    # Oldest backup first so latest record wins; rotation must not hide
+    # unretitled counter uploads from the tool.
+    return [f"{path}.bak{i}" for i in (3, 2, 1)] + [path]
+
+
+def _clean_print(value, limit=300):
+    text = redact_sensitive_text(str(value or ""))
+    text = "".join(ch if ch >= " " and ch != "\x7f" else " " for ch in text)
+    return text[:limit]
+
+
 def find_counter_title_uploads(history_path=None):
     """يمسح history.jsonl عن مرفوعات بعنوان عام/عدّاد.
 
@@ -9896,33 +9996,34 @@ def find_counter_title_uploads(history_path=None):
     من القائمة؛ لكن سجلاً مكرراً لاحقاً بلا تسمية لا يمحو تسمية
     سجل سابق للفيديو نفسه.
     """
-    path = history_path or HISTORY_FILE
     latest = {}
     captions = {}
-    try:
-        with open(path, encoding="utf-8") as source:
+    for path in _history_paths(history_path):
+        try:
+            source = open(path, encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        with source:
             for line in source:
                 try:
                     record = json.loads(line)
-                except (ValueError, TypeError):
+                except (ValueError, TypeError, RecursionError):
                     continue
                 if not isinstance(record, dict):
                     continue
                 youtube_id = str(record.get("youtube_id") or "").strip()
-                if not youtube_id:
+                if not youtube_id or not re.fullmatch(r"[A-Za-z0-9_-]{3,20}", youtube_id):
                     continue
-                if str(record.get("status") or "") not in ("uploaded", "retitled"):
+                if str(record.get("status") or "").strip().lower() not in ("uploaded", "retitled", "uploaded_reconciled"):
                     continue
                 latest[youtube_id] = record
                 caption = _record_caption(record)
                 if caption:
                     captions[youtube_id] = caption
-    except OSError:
-        return []
     found = []
     for youtube_id, record in latest.items():
         title = str(record.get("title") or "")
-        if str(record.get("status")) == "retitled":
+        if str(record.get("status")).strip().lower() == "retitled":
             continue
         if not is_generic_title(title):
             continue
@@ -9942,7 +10043,7 @@ def _retitle_candidate(item):
 
     لا يُخترع عنوان أبداً: بلا تسمية مصدر محفوظة يُتخطى الفيديو.
     """
-    caption = str(item.get("caption") or "").strip()
+    caption = redact_sensitive_text(str(item.get("caption") or "")).strip()
     if not caption:
         return ""
     line = pick_caption_line(caption) or caption
@@ -9969,7 +10070,9 @@ def _load_retitle_titles_file(path):
     قابلة للتطبيق على المرفوعات القديمة بلا تسمية محفوظة.
     """
     try:
-        with open(path, encoding="utf-8") as source:
+        if os.path.getsize(path) > 1_000_000:
+            raise ValueError("ملف العناوين المعتمدة كبير جداً (الحد 1MB).")
+        with open(path, encoding="utf-8-sig") as source:
             data = json.load(source)
     except OSError as error:
         raise ValueError(
@@ -9987,7 +10090,8 @@ def _load_retitle_titles_file(path):
     titles = {}
     for youtube_id, raw_title in data.items():
         video_id = str(youtube_id or "").strip()
-        if not video_id or not isinstance(raw_title, str) \
+        if not video_id or not re.fullmatch(r"[A-Za-z0-9_-]{3,20}", video_id) \
+                or video_id in titles or not isinstance(raw_title, str) \
                 or not raw_title.strip():
             raise ValueError(
                 "ملف العناوين المعتمدة يحتوي مدخلاً غير صالح "
@@ -10105,10 +10209,14 @@ def _check_counter_titles_on_youtube(items, youtube, print_fn):
                     + (f" للحساب {account}" if account else "")
                     + f" ({redact_sensitive_text(str(exc))})؛"
                     " القائمة من السجل فقط لهذه العناصر.")
-                continue
+                for rest in ids[start + 50:]:
+                    marks[rest] = _YOUTUBE_MARK_UNKNOWN
+                break
             for video_id in chunk:
                 if video_id not in found:
                     marks[video_id] = _YOUTUBE_MARK_MISSING
+                elif not found[video_id].strip():
+                    marks[video_id] = _YOUTUBE_MARK_UNKNOWN
                 elif is_generic_title(found[video_id]):
                     marks[video_id] = _YOUTUBE_MARK_COUNTER
                 else:
@@ -10131,19 +10239,20 @@ def run_history_report(print_fn=print, history_path=None):
     status_counts = {}
     id_counts = {}
     oldest = newest = None  # (datetime naive UTC, النص الأصلي)
-    try:
-        with open(path, encoding="utf-8") as source:
-            lines = source.readlines()
-    except OSError as error:
-        print_fn(f"خطأ: تعذر قراءة السجل: {error.strerror or error}")
-        return 2
+    lines = []
+    for candidate in _history_paths(path):
+        try:
+            with open(candidate, encoding="utf-8", errors="replace") as source:
+                lines.extend(source.readlines())
+        except OSError:
+            continue
     for line in lines:
         if not line.strip():
             continue
         total += 1
         try:
             record = json.loads(line)
-        except (ValueError, TypeError):
+        except (ValueError, TypeError, RecursionError):
             malformed += 1
             continue
         if not isinstance(record, dict):
@@ -10176,8 +10285,8 @@ def run_history_report(print_fn=print, history_path=None):
     print_fn(f"تقرير السجل ({path}) — قراءة فقط:")
     print_fn(f"- إجمالي السطور: {total}"
              + (f" (منها {malformed} تالفة)" if malformed else ""))
-    for status in sorted(status_counts):
-        print_fn(f"- الحالة {status}: {status_counts[status]}")
+    for status in sorted(status_counts)[:50]:
+        print_fn(f"- الحالة {_clean_print(status, 80)}: {status_counts[status]}")
     print_fn(f"- مرفوعات بعناوين عدّادات/واجهة ما تزال في السجل: {counter}")
     print_fn(f"- معرفات يوتيوب مكررة: {len(duplicates)}"
              f" ({extra} سجلاً زائداً)")
@@ -10186,8 +10295,8 @@ def run_history_report(print_fn=print, history_path=None):
         print_fn("  أمثلة: " + "، ".join(
             f"{vid}×{duplicates[vid]}" for vid in shown)
             + ("…" if len(duplicates) > len(shown) else ""))
-    print_fn(f"- أقدم سجل: {oldest[1] if oldest else '—'}")
-    print_fn(f"- أحدث سجل: {newest[1] if newest else '—'}")
+    print_fn(f"- أقدم سجل: {_clean_print(oldest[1], 80) if oldest else '—'}")
+    print_fn(f"- أحدث سجل: {_clean_print(newest[1], 80) if newest else '—'}")
     return 0
 
 
@@ -10243,10 +10352,10 @@ def run_retitle_counter_titles(apply=False, youtube=None, input_fn=None,
     if not apply and youtube_check:
         marks = _check_counter_titles_on_youtube(items, youtube, print_fn)
     for item, candidate, origin in plan:
-        account = f" | الحساب: {item['account']}" if item["account"] else ""
+        account = f" | الحساب: {_clean_print(item['account'], 80)}" if item["account"] else ""
         mark = marks.get(item["youtube_id"])
         print_fn(f"- {item['youtube_id']} | الحالي: {item['title']!r} | "
-                 f"المصدر: {item['url'] or '—'}{account} | "
+                 f"المصدر: {_clean_print(item['url'], 200) or '—'}{account} | "
                  + (f"المقترح ({origin}): {candidate}" if candidate
                     else "يُتخطى: لا تسمية مصدر محفوظة ولا عنوان معتمد")
                  + (f" | يوتيوب: {mark}" if mark else ""))
@@ -10279,7 +10388,8 @@ def run_retitle_counter_titles(apply=False, youtube=None, input_fn=None,
         return 0
     try:
         answer = (input_fn or _read_confirmation)(
-            f"سيُعاد عنونة {len(actionable)} فيديو على يوتيوب فعلياً. "
+            f"سيُعاد عنونة {len(actionable)} فيديو على يوتيوب فعلياً "
+            f"(كلفة تقريبية {len(actionable) * 51} وحدة حصة). "
             "اكتب «نعم» أو yes للتأكيد: ")
     except (EOFError, KeyboardInterrupt):
         print_fn("أُلغي — لم يُغيَّر شيء.")
@@ -10305,8 +10415,17 @@ def run_retitle_counter_titles(apply=False, youtube=None, input_fn=None,
                 print_fn(f"فشل {item['youtube_id']}: لم يُعثر على الفيديو "
                          "على يوتيوب (قائمة النتائج فارغة)؛ لم يُغيَّر شيء.")
                 continue
-            snippet = found_items[0].get("snippet") or {}
+            entry = found_items[0] if isinstance(found_items[0], dict) else {}
+            if str(entry.get("id") or "") != item["youtube_id"]:
+                failed += 1
+                print_fn(f"فشل {item['youtube_id']}: رد يوتيوب لفيديو مختلف؛ لم يُغيَّر شيء.")
+                continue
+            snippet = entry.get("snippet") or {}
             current_title = str(snippet.get("title") or "")
+            if not current_title.strip():
+                failed += 1
+                print_fn(f"فشل {item['youtube_id']}: عنوان حالي مفقود في الرد؛ لم يُغيَّر شيء.")
+                continue
             if not is_generic_title(current_title):
                 skipped_good += 1
                 print_fn(f"تُخطي {item['youtube_id']}: عنوانه الحالي على "
@@ -10322,6 +10441,8 @@ def run_retitle_counter_titles(apply=False, youtube=None, input_fn=None,
                     value = snippet[field]
                     new_snippet[field] = list(value) \
                         if isinstance(value, list) else value
+            if isinstance(new_snippet.get("tags"), str):
+                new_snippet.pop("tags", None)
             client.videos().update(
                 part="snippet",
                 body={"id": item["youtube_id"], "snippet": new_snippet},
@@ -10469,9 +10590,22 @@ def main(argv=None):
     if (args.dry_run or args.once) and not args.cli:
         parser.error("--dry-run and --once require --cli")
     if args.retitle_counter_titles:
-        return run_retitle_counter_titles(
-            apply=args.apply, titles_file=args.retitle_titles_file,
-            youtube_check=not args.no_youtube_check)
+        if not args.apply:
+            return run_retitle_counter_titles(
+                apply=False, titles_file=args.retitle_titles_file,
+                youtube_check=not args.no_youtube_check)
+        try:
+            lock = AutomationRunLock(
+                os.path.join(APP_DIRECTORY, ".automation.lock")).acquire()
+        except AutomationAlreadyRunning:
+            print("عملية أتمتة أخرى تعمل؛ أعد المحاولة بعد انتهائها.")
+            return 2
+        try:
+            return run_retitle_counter_titles(
+                apply=True, titles_file=args.retitle_titles_file,
+                youtube_check=True)
+        finally:
+            lock.release()
     if args.history_report:
         return run_history_report()
     if args.bridge_autostart:

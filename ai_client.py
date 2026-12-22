@@ -14,7 +14,8 @@ import threading
 import unicodedata
 import urllib.error
 import urllib.request
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 
 GEMINI_MODELS = ["gemini-2.5-flash"]
 # ملاحظة: أُزيلت gemini-2.0-flash وgemini-1.5-flash بعد تأكيد إيقاف Google
@@ -95,7 +96,9 @@ def ai_available_key(keys):
 
 def ai_mark_exhausted(keys, index, reason, keys_path, write_json, harden=None):
     """يعلّم المفتاح كمستنفد حتى منتصف الليل القادم (تتجدد حصة Gemini اليومية)."""
-    nxt = (datetime.now() + timedelta(days=1)).replace(hour=0, minute=5, second=0, microsecond=0)
+    # Gemini daily quota resets at Pacific midnight, not local.
+    pacific = datetime.now(ZoneInfo("America/Los_Angeles"))
+    nxt = (pacific + timedelta(days=1)).replace(hour=0, minute=5, second=0, microsecond=0)
     keys[index]["exhausted_until"] = nxt.isoformat(timespec="seconds")
     keys[index]["last_error"] = reason[:200]
     save_ai_keys(keys, keys_path, write_json, harden=harden)
@@ -157,12 +160,21 @@ def gemini_generate(prompt, model, keys_path, read_json, write_json,
                                "service_not_enabled", "billing")
             )
             invalid = e.code == 401 or (e.code == 403 and "API_KEY_INVALID" in body) \
-                or (e.code == 400 and key_problem) \
-                or permission_problem
+                or (e.code == 400 and key_problem)
+            if permission_problem:
+                # Project/billing block is fixable mid-session: cool down
+                # 1h, do not mark dead for the whole session.
+                keys[idx]["exhausted_until"] = (
+                    datetime.now(timezone.utc) + timedelta(hours=1)
+                ).isoformat(timespec="seconds")
+                keys[idx]["last_error"] = "منع مشروع: فعّل Generative Language API أو راجع الفوترة"
+                save_ai_keys(keys, keys_path, write_json, harden=harden)
+                if log_cb:
+                    log_cb(f"مفتاح Gemini #{idx+1} ممنوع على مستوى المشروع — تبريد ساعة؛ فعّل الخدمة أو راجع الفوترة")
+                continue
             if invalid:
                 mark_key_dead(key)
-                reason = "منع مشروع: فعّل Generative Language API أو راجع الفوترة" \
-                    if permission_problem else f"مفتاح غير صالح (HTTP {e.code})"
+                reason = f"مفتاح غير صالح (HTTP {e.code})"
                 ai_mark_exhausted(keys, idx, reason, keys_path, write_json, harden=harden)
                 if log_cb:
                     log_cb(f"مفتاح Gemini #{idx+1} مرفوض ({e.code}) — {reason}")
@@ -213,7 +225,11 @@ def ai_ping_key(key, model, timeout=30):
     """اختبار سريع لمفتاح واحد. يعيد (نجاح؟، رسالة)."""
     try:
         text = _gemini_call("أجب بكلمة واحدة: تم", key, model, timeout=timeout, max_tokens=16)
-        return (True, "يعمل") if text else (False, "رد فارغ")
+        if text:
+            with _DEAD_KEY_LOCK:
+                _DEAD_KEY_HASHES.discard(_key_fingerprint(key))
+            return True, "يعمل"
+        return False, "رد فارغ"
     except urllib.error.HTTPError as e:
         return False, f"HTTP {e.code}"
     except Exception as e:
@@ -237,10 +253,15 @@ def check_gemini_key(key, timeout=5, urlopen=None):
             resp.read(1024)
         return "valid"
     except urllib.error.HTTPError as e:
-        if e.code in (401, 403):
-            return "dead"
-        if e.code == 429:
+        try:
+            body = e.read(4096).decode("utf-8", "ignore").lower()
+        except Exception:
+            body = ""
+        if e.code == 429 or "resource_exhausted" in body:
             return "exhausted"
+        if e.code == 401 or "api_key_invalid" in body or "api key not valid" in body:
+            return "dead"
+        # 403 permission/billing is fixable; never mark dead on it.
         return "unknown"
     except Exception:
         return "unknown"

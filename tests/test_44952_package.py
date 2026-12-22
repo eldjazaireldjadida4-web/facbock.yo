@@ -120,7 +120,7 @@ class FakeYouTube:
                     def execute(self):
                         if outer.items is not None:
                             return {"items": outer.items}
-                        return {"items": [{"snippet": dict(outer.snippet)}]}
+                        return {"items": [{"id": id.split(",")[0], "snippet": dict(outer.snippet)}]}
                 return Req()
 
             def update(self, part, body):

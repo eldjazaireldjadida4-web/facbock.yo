@@ -122,10 +122,34 @@ def read_config(path: str | os.PathLike[str]) -> tuple[configparser.ConfigParser
         except (OSError, UnicodeError, configparser.Error) as error:
             errors.append(error)
             continue
+        if candidate == config_path and not parser.sections():
+            # Empty/comments-only primary (e.g. truncated by an editor):
+            # never adopt it over a valid backup — that silently loses
+            # the bridge token and every setting.
+            errors.append(ConfigRecoveryError(f"{config_path.name} is empty."))
+            continue
+        if candidate == config_path and not parser.get(
+                "BRIDGE", "TOKEN", fallback="").strip():
+            # Truncated-but-parseable primary that lost the bridge token
+            # while a backup still has it: recover instead of adopting.
+            for backup in candidates[1:]:
+                try:
+                    if backup.is_symlink() or not backup.is_file():
+                        continue
+                    other = _parse_text(_read_private_text(backup))
+                except (OSError, UnicodeError, configparser.Error):
+                    continue
+                if other.get("BRIDGE", "TOKEN", fallback="").strip():
+                    errors.append(ConfigRecoveryError(
+                        f"{config_path.name} looks truncated."))
+                    break
+            else:
+                return parser, candidate
+            continue
         if candidate != config_path:
             try:
                 write_config_atomically(parser, config_path, backup=False)
-            except ConfigRecoveryError as error:
+            except (ConfigRecoveryError, OSError) as error:
                 # المسار الأساسي رابط رمزي أو غير قابل للاستبدال: النسخة
                 # الاحتياطية صالحة، فلا نُسقط الاسترداد بسبب إعادة الكتابة.
                 errors.append(error)
@@ -152,8 +176,8 @@ def read_config_strict(path: str | os.PathLike[str]) -> configparser.ConfigParse
         )
     # FileNotFoundError/OSError/UnicodeError/configparser.Error تنتشر كما هي.
     parser = _parse_text(_read_private_text(config_path, harden=False))
-    if not parser.sections():
-        raise ConfigRecoveryError(f"{config_path.name} is empty.")
+    if not parser.sections() or not parser.has_section("SETTINGS"):
+        raise ConfigRecoveryError(f"{config_path.name} is empty or truncated.")
     return parser
 
 
