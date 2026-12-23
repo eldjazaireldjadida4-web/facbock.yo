@@ -152,6 +152,8 @@ def test_channel_upload_limit_does_not_exhaust_project_bucket(monkeypatch, tmp_p
     assert app.classify_upload_error(_http_error(400, "uploadLimitExceeded")) == "channel_limit"
     assert result == "CHANNEL_LIMIT_ERROR"
     assert youtube.insert_calls == 1
-    assert quota.used == 1
+    # 4.49.58 audit2: a definitive refusal published nothing, so the
+    # registered seat is refunded (and the bucket is not exhausted).
+    assert quota.used == 0
     assert quota.can_afford()
-    assert state["youtube_uploads_used"] == 1
+    assert state["youtube_uploads_used"] == 0

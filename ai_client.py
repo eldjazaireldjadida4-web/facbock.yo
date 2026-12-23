@@ -35,19 +35,26 @@ _DEAD_KEY_HASHES: set[str] = set()
 _DEAD_KEY_LOCK = threading.Lock()
 
 
+def _clean_key(key):
+    """مفتاح بلا فراغات طرفية: النسخ واللصق يضيف مسافات/أسطراً أحياناً،
+    والمفتاح المبطّن كان يُرسل كما هو فيُرفض، وبصمته تختلف عن بصمة
+    المفتاح النظيف نفسه فلا يطابق تعليم «ميت» لاحقاً (4.49.58)."""
+    return str(key or "").strip()
+
+
 def _key_fingerprint(key):
-    return hashlib.sha256(str(key or "").encode("utf-8")).hexdigest()
+    return hashlib.sha256(_clean_key(key).encode("utf-8")).hexdigest()
 
 
 def mark_key_dead(key):
     """يعلّم مفتاحاً كميت لهذه الجلسة؛ يُتخطى في كل نداء لاحق."""
-    if key:
+    if _clean_key(key):
         with _DEAD_KEY_LOCK:
             _DEAD_KEY_HASHES.add(_key_fingerprint(key))
 
 
 def key_is_dead(key):
-    if not key:
+    if not _clean_key(key):
         return False
     with _DEAD_KEY_LOCK:
         return _key_fingerprint(key) in _DEAD_KEY_HASHES
@@ -64,9 +71,20 @@ def load_ai_keys(keys_path, read_json):
     return keys if isinstance(keys, list) else []
 
 def save_ai_keys(keys, keys_path, write_json, harden=None):
-    write_json(keys_path, keys)
-    if harden is not None:
-        harden(keys_path)
+    """يحفظ المفاتيح؛ فشل الحفظ لا يُسقط دورة الرفع (4.49.58).
+
+    الحالة في الذاكرة (تبريد/استنفاد) تبقى سارية لهذه الدورة حتى لو
+    تعذّرت الكتابة (قرص ممتلئ/أذونات)، فيُسجَّل الفشل ويُتابَع بدل
+    قتل الدورة كلها بسبب ملف جانبي. يعيد True عند النجاح.
+    """
+    try:
+        write_json(keys_path, keys)
+        if harden is not None:
+            harden(keys_path)
+    except Exception as exc:  # noqa: BLE001 - الحفظ جانبي لا قاتل للدورة
+        logging.warning("تعذّر حفظ مفاتيح Gemini (%s) — المتابعة بالحالة في الذاكرة", exc)
+        return False
+    return True
 
 def _iso_in_past(iso_text):
     if not iso_text:
@@ -91,7 +109,7 @@ def ai_available_key(keys):
         key = entry.get("key")
         if isinstance(key, str) and key.strip() and not key_is_dead(key) \
                 and _iso_in_past(entry.get("exhausted_until", "")):
-            return i, key
+            return i, _clean_key(key)
     return None, None
 
 def ai_mark_exhausted(keys, index, reason, keys_path, write_json, harden=None):
@@ -102,6 +120,46 @@ def ai_mark_exhausted(keys, index, reason, keys_path, write_json, harden=None):
     keys[index]["exhausted_until"] = nxt.isoformat(timespec="seconds")
     keys[index]["last_error"] = reason[:200]
     save_ai_keys(keys, keys_path, write_json, harden=harden)
+
+# علامات نوع الحصة في جسم خطأ 429 من Gemini: quotaId مثل
+# GenerateRequestsPerMinutePerProjectPerModel-FreeTier أو
+# GenerateRequestsPerDayPerProjectPerModel-FreeTier، وRetryInfo.retryDelay.
+_QUOTA_PER_DAY_MARKERS = ("perday", "per_day", "per day", "daily", "requestsperday")
+_QUOTA_PER_MINUTE_MARKERS = ("perminute", "per_minute", "per minute", "requestsperminute")
+_RETRY_DELAY_RE = re.compile(
+    r'"retry_?delay"\s*:\s*"?([0-9]+(?:\.[0-9]+)?)\s*s?"?', re.IGNORECASE)
+
+
+def _gemini_429_cooldown_seconds(body):
+    """ثواني تبريد 429 قصير، أو None لتبريد حتى منتصف ليل الباسيفيك.
+
+    حصة الدقيقة (PerMinute) تتجدد بعد ثوانٍ: تعطيل المفتاح حتى منتصف
+    الليل عليها كان يهدر مفتاحاً سليماً يوماً كاملاً (4.49.58)، فيُحترم
+    retryDelay إن وُجد وإلا ~60 ثانية. حصة اليوم (PerDay) تبقى حتى
+    منتصف الليل مهما قال retryDelay. بلا علامة نوع: retryDelay قصير
+    صريح (≤120 ثانية) يُحترم، وإلا السلوك القديم المحافظ (منتصف الليل).
+    """
+    lowered = str(body or "").lower()
+    match = _RETRY_DELAY_RE.search(lowered)
+    retry_delay = float(match.group(1)) if match else None
+    # حقل quotaId وحده يحدّد نوع الحصة إن وُجد: مسح الجسم كله كان
+    # يلتقط كلمة «daily» في نص مساعدة مرافق لحصة دقيقة فيعطّل المفتاح
+    # حتى منتصف الليل (تدقيق 4.49.58 الثاني). بلا quotaId يبقى مسح
+    # الجسم كما كان، وquotaId مجهول النوع يقع على قاعدة retryDelay.
+    quota_ids = " ".join(
+        re.findall(r'"quota_?id"\s*:\s*"([^"]*)"', lowered))
+    scope = quota_ids or lowered
+    if any(marker in scope for marker in _QUOTA_PER_DAY_MARKERS):
+        return None
+    if any(marker in scope for marker in _QUOTA_PER_MINUTE_MARKERS):
+        delay = retry_delay if retry_delay is not None else 60.0
+        # حدّ أدنى حتى لا يُعاد تجربة المفتاح نفسه فوراً في حلقة،
+        # وحدّ أعلى حتى لا يتحول «قصير» إلى تعطيل يوم مقنّع.
+        return max(10.0, min(delay, 3600.0))
+    if retry_delay is not None and retry_delay <= 120:
+        return max(10.0, retry_delay)
+    return None
+
 
 def _gemini_call(prompt, api_key, model, timeout=45, max_tokens=700):
     """نداء REST مباشر لـ Gemini بدون مكتبات إضافية؛ المفتاح في ترويسة لا في الرابط."""
@@ -114,7 +172,7 @@ def _gemini_call(prompt, api_key, model, timeout=45, max_tokens=700):
     }).encode("utf-8")
     req = urllib.request.Request(url, data=body,
                                  headers={"Content-Type": "application/json",
-                                          "x-goog-api-key": api_key})
+                                          "x-goog-api-key": _clean_key(api_key)})
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         data = json.loads(resp.read().decode("utf-8"))
     parts = (data.get("candidates") or [{}])[0].get("content", {}).get("parts") or []
@@ -138,11 +196,26 @@ def gemini_generate(prompt, model, keys_path, read_json, write_json,
                 log_cb("كل مفاتيح Gemini مستنفدة اليوم — سأستخدم التحسين العادي")
             return None, keys
         try:
-            return _gemini_call(prompt, key, model, max_tokens=max_tokens), keys
+            text = _gemini_call(prompt, key, model, max_tokens=max_tokens)
+            if text and text.strip():
+                return text, keys
+            # رد فارغ (لا مرشحين/لا نص، حجب سلامة أو قطع): فشل لا نجاح
+            # (4.49.58) — كان يُعاد كنص فارغ فيُعامل عنواناً فارغاً بلا
+            # تجربة مفتاح آخر. تبريد قصير وانتقال للتالي.
+            keys[idx]["exhausted_until"] = (
+                datetime.now(timezone.utc) + timedelta(minutes=10)
+            ).isoformat(timespec="seconds")
+            keys[idx]["last_error"] = "رد فارغ من Gemini"
+            save_ai_keys(keys, keys_path, write_json, harden=harden)
+            if log_cb:
+                log_cb(f"رد فارغ من مفتاح Gemini #{idx+1} — تبريد قصير وتجربة التالي…")
+            continue
         except urllib.error.HTTPError as e:
             body = ""
             try:
-                body = e.read().decode("utf-8", "ignore")[:300]
+                # جسم 429 يحمل quotaId وretryDelay بعد رسالة طويلة؛
+                # قصّه عند 300 حرف كان يخفيهما عن تحليل نوع الحصة.
+                body = e.read().decode("utf-8", "ignore")[:8192]
             except Exception:
                 pass
             # 400 قد يعني طلباً غير صالح (نموذج متقاعد، حدّ رموز) لا مفتاحاً
@@ -180,10 +253,25 @@ def gemini_generate(prompt, model, keys_path, read_json, write_json,
                     log_cb(f"مفتاح Gemini #{idx+1} مرفوض ({e.code}) — {reason}")
                 continue
             if e.code == 429:
-                ai_mark_exhausted(keys, idx, "نفاد الحصة (HTTP 429)",
-                                  keys_path, write_json, harden=harden)
-                if log_cb:
-                    log_cb(f"نفدت حصة مفتاح Gemini #{idx+1} — الانتقال للتالي…")
+                cooldown_seconds = _gemini_429_cooldown_seconds(body)
+                if cooldown_seconds is None:
+                    # حصة يومية (أو مجهولة بلا retryDelay قصير): حتى
+                    # منتصف ليل الباسيفيك كما كان.
+                    ai_mark_exhausted(keys, idx, "نفاد الحصة اليومية (HTTP 429)",
+                                      keys_path, write_json, harden=harden)
+                    if log_cb:
+                        log_cb(f"نفدت حصة مفتاح Gemini #{idx+1} اليومية — الانتقال للتالي…")
+                else:
+                    # حصة دقيقة: تبريد قصير فقط، المفتاح يعود بعد ثوانٍ.
+                    keys[idx]["exhausted_until"] = (
+                        datetime.now(timezone.utc)
+                        + timedelta(seconds=cooldown_seconds)
+                    ).isoformat(timespec="seconds")
+                    keys[idx]["last_error"] = "نفاد الحصة للدقيقة (HTTP 429)"
+                    save_ai_keys(keys, keys_path, write_json, harden=harden)
+                    if log_cb:
+                        log_cb(f"نفدت حصة الدقيقة لمفتاح Gemini #{idx+1} — "
+                               f"تبريد {int(cooldown_seconds)} ثانية والانتقال للتالي…")
                 continue
             # خطأ طلب/خادم غير مرتبط بالمفتاح: تبريد قصير بدل تعطيل يوم كامل.
             cooldown = (datetime.now() + timedelta(minutes=10)).isoformat(timespec="seconds")
@@ -246,7 +334,7 @@ def check_gemini_key(key, timeout=5, urlopen=None):
     opener = urlopen or urllib.request.urlopen
     req = urllib.request.Request(
         "https://generativelanguage.googleapis.com/v1beta/models?pageSize=1",
-        headers={"x-goog-api-key": key},
+        headers={"x-goog-api-key": _clean_key(key)},
     )
     try:
         with opener(req, timeout=timeout) as resp:
@@ -335,8 +423,13 @@ _SOURCE_TAIL_STOPWORDS = (
     "هنا", "هناك", "هذا", "هذه", "ذلك", "تلك",
 )
 _SOURCE_TAIL_WORD = r"[^\s،,؛:.|·•—–]+"
+# فحص كلمة التوقف يطال أول كلمة في الذيل أيضاً (4.49.58): كان يطال ما
+# بعد الأولى فقط، فعبارة «منقول من عن المباراة هدف رائع» ابتلع ذيلُها
+# المحتوى كله لأن «عن» أول كلمة لم تُفحص. الآن الذيل فارغ وتُحذف
+# العبارة وحدها ويبقى المحتوى.
 _SOURCE_TAIL = (
-    r"(?:[ \t]+(?!(?:صفحة[ \t]*\d))" + _SOURCE_TAIL_WORD
+    r"(?:[ \t]+(?!(?:صفحة[ \t]*\d))(?!(?:"
+    + "|".join(_SOURCE_TAIL_STOPWORDS) + r")\b)" + _SOURCE_TAIL_WORD
     + r"(?:[ \t]+(?!(?:" + "|".join(_SOURCE_TAIL_STOPWORDS) + r")\b)"
     + _SOURCE_TAIL_WORD + r"){0,3})?"
 )
@@ -346,7 +439,23 @@ _SOURCE_TAIL_EN_STOPWORDS = (
     "here", "there", "this", "that", "and", "or", "from", "to", "of",
 )
 _SOURCE_TAIL_EN = (
-    r"(?:[ \t]+" + _SOURCE_TAIL_WORD
+    r"(?:[ \t]+(?!(?:" + "|".join(_SOURCE_TAIL_EN_STOPWORDS) + r")\b)"
+    + _SOURCE_TAIL_WORD
+    + r"(?:[ \t]+(?!(?:" + "|".join(_SOURCE_TAIL_EN_STOPWORDS) + r")\b)"
+    + _SOURCE_TAIL_WORD + r"){0,3})?"
+)
+# ذيل بعد نقطتين («مصدر: X»، «Source: X»، «بواسطة: X» — تدقيق
+# 4.49.58 الثاني): كالذيل العادي لكن الفراغ بعد النقطتين اختياري
+# («مصدر:الوطنية»)، وبنفس حدّ الكلمات وكلمات التوقف والفواصل.
+_COLON_SOURCE_TAIL = (
+    r"(?:[ \t]*(?!(?:صفحة[ \t]*\d))(?!(?:"
+    + "|".join(_SOURCE_TAIL_STOPWORDS) + r")\b)" + _SOURCE_TAIL_WORD
+    + r"(?:[ \t]+(?!(?:" + "|".join(_SOURCE_TAIL_STOPWORDS) + r")\b)"
+    + _SOURCE_TAIL_WORD + r"){0,3})?"
+)
+_COLON_SOURCE_TAIL_EN = (
+    r"(?:[ \t]*(?!(?:" + "|".join(_SOURCE_TAIL_EN_STOPWORDS) + r")\b)"
+    + _SOURCE_TAIL_WORD
     + r"(?:[ \t]+(?!(?:" + "|".join(_SOURCE_TAIL_EN_STOPWORDS) + r")\b)"
     + _SOURCE_TAIL_WORD + r"){0,3})?"
 )
@@ -373,6 +482,13 @@ _SOURCE_PHRASE_PATTERNS = tuple(
         r"\b(via|on|from|shared\s+from|reposted\s+from)\s+facebook\b",
         r"\b(reposted|shared)\s+(from|via|on)" + _SOURCE_TAIL_EN,
         r"(?m)^\s*المصدر\s*[:：]\s*[^\n]*$",
+        # إشارة مصدر بنقطتين وسط السطر باسم غير معروف («هدف رائع
+        # مصدر: الوطنية TV»، «Source: …»، «بواسطة: …» — تدقيق
+        # 4.49.58 الثاني)؛ الاسم المعروف يُستهلك قبلها في
+        # _strip_partial_page_leaks فيبقى المحتوى بعده، وهنا ذيل
+        # محدود كذيل «منقول من». تذييل «المصدر الأصلي:» محمي قبلها.
+        r"(?<!\w)[وف]?(?:المصدر|مصدر|بواسطة)\s*[:：]" + _COLON_SOURCE_TAIL,
+        r"(?<!\w)source\s*[:：]" + _COLON_SOURCE_TAIL_EN,
         # «ميتا» كلمة مستقلة فقط (4.49.41): بلا حدّ كلمة كانت تضرب
         # «ميتافيزيقا» و«الميتا» المشروعتين. حرف جر/عطف ملتصق بها
         # («وميتا»، «بميتا») يُجرَّد معها (4.49.42) كما يُجرَّد
@@ -395,7 +511,8 @@ def _page_name_pattern(name):
     raw = str(name or "").strip()
     if not raw:
         return None
-    variants = {raw, raw.replace(" ", ""), raw.replace("_", " ")}
+    variants = {raw, raw.replace(" ", ""), raw.replace("_", " "),
+                raw.replace(" ", "_")}
     parts = []
     for variant in variants:
         variant = variant.strip()
@@ -466,17 +583,29 @@ def _page_name_has_source_cue(text, match):
     return False
 
 
+def _normalized_name_key(value):
+    return re.sub(r"[\s_]+", "", str(value or "")).casefold()
+
+
 def _is_exact_page_name(tag, page_names):
-    """وسم يساوي اسم الصفحة حرفياً (بلا فراغات) يُسقط: الوسم هو الاسم نفسه
-    لا موضوعاً — أما وسم يحمل الاسم ضمن كلمات أخرى فيبقى لفحص الإشارات."""
-    key = re.sub(r"\s+", "", str(tag or "")).casefold()
+    """وسم يساوي اسم الصفحة حرفياً (بلا فراغات أو شرطات سفلية) يُسقط:
+    الوسم هو الاسم نفسه لا موضوعاً — أما وسم يحمل الاسم ضمن كلمات أخرى
+    فيبقى لفحص الإشارات. وسم يساوي بداية الاسم وحدها («الوطنية» من
+    «الوطنية TV»، أو «الوطنية_TV») تسرّب جزئي يُسقط أيضاً (4.49.58)،
+    بشرط ألا تكون البداية قصيرة عامة («كرة» من «كرة القدم» موضوع)."""
+    key = _normalized_name_key(tag)
     if not key:
         return False
     names = page_names if isinstance(page_names, (list, tuple, set)) else [page_names]
     for name in names:
-        raw = re.sub(r"\s+", "", str(name or "")).casefold()
+        raw = _normalized_name_key(name)
         if raw and raw == key:
             return True
+        words = str(name or "").split()
+        for i in range(1, len(words)):
+            prefix = _normalized_name_key(" ".join(words[:i]))
+            if len(prefix) >= 4 and prefix == key:
+                return True
     return False
 
 
@@ -529,6 +658,129 @@ def _strip_page_names(text, names):
     return cleaned
 
 
+# تسرّبات جزئية (4.49.58): نطاق فيسبوك العاري كان يفقد كلمة facebook
+# وحدها فيبقى «.com» يتيماً، و«@handle» ووسم الصفحة الملتصق
+# («#الوطنيةTV»/«#الوطنية_TV») و«صفحة الوطنية» (بداية الاسم فقط)
+# و«المصدر: الوطنية TV» وسط السطر كانت تمر كلها إلى يوتيوب.
+_BARE_FB_DOMAIN_RE = re.compile(
+    # حرف جر قبل النطاق («على facebook.com») يُحذف معه فلا يبقى يتيماً.
+    # نطاقات الروابط المختصرة («fb.watch/…»، «facebook.watch/…»،
+    # «fb.me/…») ولاحقات مضيف بعد النطاق («facebook.com.evil.com/x»)
+    # تُحذف كاملة بمسارها (تدقيق 4.49.58 الثاني): حذف «fb» وحدها
+    # كان يترك «.watch/abc123» قمامة في العنوان والوسوم.
+    r"(?<!\w)(?:(?:على|في|من|عبر|on|from|via|at)[ \t]+)?"
+    r"(?:https?://)?(?:(?:www|m|web|touch|mbasic)\.)?"
+    r"(?:facebook|fb)\.(?:com|watch|me)(?:\.[a-z0-9-]+)*"
+    r"(?![\w-])(?:[/?#][^\s،,;]*)?",
+    re.IGNORECASE)
+# مقبض «@handle» بعد فراغ/بداية؛ البريد الإلكتروني (حرف قبل @) لا يُمسّ.
+_HANDLE_RE = re.compile(r"(?<!\w)@\w+(?:[._-]\w+)*")
+# تذييل الإسناد المقصود: يُحمى كاملاً من التجريد ويُعاد كما هو.
+_ATTRIBUTION_FOOTER_RE = re.compile(
+    r"(?:المصدر الأصلي|رابط المقطع الأصلي)\s*[:：][^\n]*")
+
+
+def _page_name_alternation(names, *, full=True, prefixes=True):
+    """بدائل اسم الصفحة (كاملاً و/أو بداياته) لنمط واحد، الأطول أولاً."""
+    variants = set()
+    for name in names:
+        words = str(name or "").split()
+        if not words:
+            continue
+        forms = []
+        if full:
+            forms.append(" ".join(words))
+        if prefixes:
+            forms.extend(" ".join(words[:i]) for i in range(1, len(words)))
+        for form in forms:
+            variants.add(form)
+            variants.add(form.replace(" ", ""))
+            variants.add(form.replace(" ", "_"))
+    parts = [re.escape(v).replace(r"\ ", r"\s+")
+             for v in sorted(variants, key=len, reverse=True) if v]
+    return "|".join(parts)
+
+
+def _strip_partial_page_leaks(text, names):
+    """يحذف تسرّب اسم الصفحة الجزئي في سياقات مصدر صريحة فقط:
+    «المصدر: <الاسم أو بدايته>» وسط السطر، و«صفحة/قناة <بدايته>»،
+    وبداية الاسم توقيعاً بعد/قبل فاصل. بلا سياق تبقى البداية لأنها
+    قد تكون موضوع المحتوى. تذييل «المصدر الأصلي:» محمي قبل النداء."""
+    cleaned = text
+    alternation = _page_name_alternation(names)
+    if alternation:
+        # أطول عبارة مصدر أولاً في مطابقة واحدة (تدقيق 4.49.58
+        # الثاني): «صفحة <الاسم>» كانت تُستهلك قبل «منقول من صفحة
+        # <الاسم>» فيبقى «منقول من هدف رائع» وذيل العبارة يبتلع
+        # العنوان كله، و«من/بواسطة صفحة <الاسم>» يتركان حرفاً يتيماً.
+        # «صفحة/قناة» اختيارية بين العبارة والاسم فيُستهلك الكل معاً.
+        cleaned = re.sub(
+            r"(?<!\w)(?:منقول\s+(?:من|عن)|نُ?قل\s+من"
+            r"|أعيد\s+نشره\s+(?:من|عن|عبر)"
+            r"|إعادة\s+نشره?\s+(?:من|عن|على|عبر)"
+            r"|منشور\s+(?:من|على|في)|من\s+(?:صفحة|قناة)|بواسطة)"
+            r"\s+(?:(?:ال)?(?:صفحة|قناة)\s+)?(?:"
+            + alternation + r")(?!\w)",
+            " ", cleaned, flags=re.IGNORECASE)
+        # «من <الاسم الكامل>» وحده: حذف الاسم وحده كان يترك «من»
+        # يتيمة قبل المحتوى. الاسم الكامل فقط، فبدايته وحدها بعد
+        # «من» قد تكون محتوى («من اليوم هدف رائع»).
+        full_alternation = _page_name_alternation(names, prefixes=False)
+        if full_alternation:
+            cleaned = re.sub(
+                r"(?<!\w)من\s+(?:" + full_alternation + r")(?!\w)",
+                " ", cleaned, flags=re.IGNORECASE)
+        # إشارة مصدر بنقطتين + اسم معروف («مصدر:»، «Source:»،
+        # «بواسطة:» — تدقيق 4.49.58 الثاني) تُستهلك معاً فيبقى
+        # المحتوى بعد الاسم؛ تذييل «المصدر الأصلي:» محمي قبل النداء.
+        cleaned = re.sub(
+            r"(?<!\w)(?:[وف]?(?:المصدر|مصدر|بواسطة)|source)"
+            r"\s*[:：]\s*(?:(?:ال)?(?:صفحة|قناة)\s+)?(?:"
+            + alternation + r")(?!\w)",
+            " ", cleaned, flags=re.IGNORECASE)
+        cleaned = re.sub(
+            r"(?<!\w)[وفبلك]?(?:ال)?(?:صفحة|قناة)\s+(?:"
+            + alternation + r")(?!\w)",
+            " ", cleaned, flags=re.IGNORECASE)
+    prefix_alternation = _page_name_alternation(names, full=False)
+    if prefix_alternation:
+        cleaned = re.sub(
+            r"(?m)^[ \t]*(?:" + prefix_alternation + r")[ \t]*[|·•][ \t]*",
+            " ", cleaned, flags=re.IGNORECASE)
+        cleaned = re.sub(
+            r"(?m)[ \t]*[|·•—–][ \t]*(?:" + prefix_alternation
+            + r")[ \t]*$",
+            " ", cleaned, flags=re.IGNORECASE)
+    return cleaned
+
+
+def _strip_page_hashtags(text, names):
+    """يحذف وسماً هو اسم الصفحة ملتصقاً/بشرطات سفلية أو بدايته وحدها،
+    أو يحمل الاسم الكامل داخله؛ وسوم الموضوع المركّبة تبقى."""
+    full_targets = set()
+    prefix_targets = set()
+    for name in names:
+        words = str(name or "").split()
+        if not words:
+            continue
+        full_targets.add(_normalized_name_key(name))
+        for i in range(1, len(words)):
+            prefix = _normalized_name_key(" ".join(words[:i]))
+            if len(prefix) >= 4:
+                prefix_targets.add(prefix)
+    if not full_targets:
+        return text
+
+    def _replace(match):
+        core = _normalized_name_key(match.group(1))
+        if core in full_targets or core in prefix_targets \
+                or any(target and target in core for target in full_targets):
+            return " "
+        return match.group(0)
+
+    return re.sub(r"#(\w+)", _replace, text)
+
+
 def strip_source_mentions(text, page_names=None):
     """يحذف إشارات المصدر من نص موجَّه إلى YouTube: «فيسبوك» بأي حالة،
     واسم الصفحة عند معرفته، وعبارات مثل «من صفحة» و«منقول من» و«نُقل من»
@@ -540,6 +792,24 @@ def strip_source_mentions(text, page_names=None):
         return ""
     cleaned = unicodedata.normalize("NFC", str(text)).translate(_BIDI_MARKS)
     names = page_names if isinstance(page_names, (list, tuple, set)) else [page_names]
+    # تذييل الإسناد المقصود يُحمى حرفياً (4.49.58): «المصدر الأصلي: صفحة
+    # الوطنية TV» كان يُجرَّد منه اسم الصفحة فيبقى «المصدر الأصلي» وحده.
+    footers = []
+    placeholder_prefix = "FACBOCKFOOTER"
+    while placeholder_prefix in cleaned:
+        placeholder_prefix += "X"
+
+    def _protect_footer(match):
+        footers.append(match.group(0).strip())
+        return f" {placeholder_prefix}{len(footers) - 1}END "
+
+    cleaned = _ATTRIBUTION_FOOTER_RE.sub(_protect_footer, cleaned)
+    # تسرّبات لا تحتاج إشارة مصدر: نطاق فيسبوك العاري (قبل حذف كلمة
+    # facebook وحدها وترك «.com»)، المقابض، ووسوم اسم الصفحة.
+    cleaned = _BARE_FB_DOMAIN_RE.sub(" ", cleaned)
+    cleaned = _HANDLE_RE.sub(" ", cleaned)
+    cleaned = _strip_page_hashtags(cleaned, names)
+    cleaned = _strip_partial_page_leaks(cleaned, names)
     # اسم الصفحة يُجرَّد قبل عبارات المصدر أيضاً (4.49.41): اسم أطول من
     # ذيل العبارة المحدود (أربع كلمات) كان يترك بقايا جزئية لا يطابقها
     # تجريد الاسم بعدها («القدم العالمية»). التجريد المبكر مشروط بإشارة
@@ -548,7 +818,11 @@ def strip_source_mentions(text, page_names=None):
     for pattern in _SOURCE_PHRASE_PATTERNS:
         cleaned = pattern.sub(" ", cleaned)
     cleaned = _strip_page_names(cleaned, names)
-    return _tidy_after_source_strip(cleaned)
+    cleaned = _strip_partial_page_leaks(cleaned, names)
+    result = _tidy_after_source_strip(cleaned)
+    for index, footer in enumerate(footers):
+        result = result.replace(f"{placeholder_prefix}{index}END", footer)
+    return result
 
 
 def clean_generated_title_text(value, page_names=None):

@@ -25,6 +25,7 @@
 from __future__ import annotations
 
 import hmac
+import ipaddress
 import json
 import logging
 import math
@@ -81,6 +82,23 @@ def token_charset_ok(token: object) -> bool:
     """
     text = str(token or "")
     return bool(text) and all(0x21 <= ord(char) <= 0x7E for char in text)
+
+
+def is_loopback_peer(address: object) -> bool:
+    """عنوان الطرف المتصل عنوان loopback فعلاً (127.0.0.0/8 أو ::1).
+
+    دفاع في العمق (تدقيق 4.49.58): الخادم يرتبط بـ127.0.0.1 أصلاً
+    وطلبات tailscale serve تبدو منه، لكن أي اتصال يصل من عنوان غير
+    محلي — ربط خاطئ أو وسيط غير متوقع — يُرفض عند القبول بدل خدمته.
+    اسم مضيف أو قيمة غير قابلة للتحليل ليست loopback.
+    """
+    host = str(address or "").strip()
+    if "%" in host:  # معرّف منطقة IPv6 مثل ::1%lo
+        host = host.split("%", 1)[0]
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
 
 
 def bridge_config_errors(enabled: bool, port: object, token: object) -> list[str]:
@@ -309,6 +327,9 @@ class BridgeServer:
             except Exception:
                 pass
             try:
+                # server_close يقطع أيضاً اتصالات keep-alive القائمة
+                # (انظر _BridgeHTTPServer) فلا تبقى حيّة بعد الإيقاف
+                # ولا تخدم طلباً جديداً على الاتصال نفسه.
                 httpd.server_close()
             except Exception:
                 pass
@@ -391,6 +412,12 @@ class BridgeServer:
         try:
             if path == "/status":
                 payload = dict(self._status_provider() or {})
+                if "config_reload_error" in payload:
+                    # خطأ إعادة تحميل الإعدادات قد يضمّن سطراً من
+                    # config.ini أو مساراً؛ يُنقّح هنا أيضاً ولو نقّحه
+                    # المنتج، فلا يخرج سرّ عبر الحالة (4.49.58).
+                    payload["config_reload_error"] = _sanitize_text(
+                        payload.get("config_reload_error"))
                 payload["bridge"] = {
                     "running": True,
                     "uptime_seconds": self.uptime_seconds(),
@@ -445,22 +472,47 @@ class BridgeServer:
 
 
 class _BridgeHTTPServer(ThreadingHTTPServer):
-    """خادم بخيوط محدودة العدد: اتصالات زائدة تُغلق فوراً بدل خيوط بلا حد (M2)."""
+    """خادم بخيوط محدودة العدد: اتصالات زائدة تُغلق فوراً بدل خيوط بلا حد (M2).
+
+    يتتبع المقابس النشطة أيضاً: إغلاق الخادم وحده (server_close)
+    يغلق مقبس الاستماع فقط ويترك اتصالات keep-alive الخاملة حيّة
+    حتى مهلة الاتصال — بل قابلة لطلب جديد بعد stop(). عند الإغلاق
+    تُقطع كل المقابس النشطة فتنتهي خيوطها فوراً (تدقيق 4.49.58).
+    واتصال من عنوان غير loopback يُرفض عند القبول (دفاع في العمق).
+    """
 
     daemon_threads = True
     block_on_close = False
 
     def __init__(self, *args, max_connections: int = _MAX_CONNECTIONS, **kwargs):
         self._slots = threading.BoundedSemaphore(max_connections)
+        self._active_sockets: set = set()
+        self._active_lock = threading.Lock()
+        self._closing = False
         super().__init__(*args, **kwargs)
 
     def process_request(self, request, client_address):
+        peer = client_address[0] if client_address else ""
+        if not is_loopback_peer(peer):
+            logging.info("جسر التقارير: رُفض اتصال من عنوان غير محلي %s.", peer or "?")
+            self.shutdown_request(request)
+            return
         if not self._slots.acquire(blocking=False):
+            self.shutdown_request(request)
+            return
+        with self._active_lock:
+            closing = self._closing
+            if not closing:
+                self._active_sockets.add(request)
+        if closing:
+            self._slots.release()
             self.shutdown_request(request)
             return
         try:
             super().process_request(request, client_address)
         except Exception:
+            with self._active_lock:
+                self._active_sockets.discard(request)
             self._slots.release()
             raise
 
@@ -468,7 +520,28 @@ class _BridgeHTTPServer(ThreadingHTTPServer):
         try:
             super().process_request_thread(request, client_address)
         finally:
+            with self._active_lock:
+                self._active_sockets.discard(request)
             self._slots.release()
+
+    def close_active_connections(self) -> None:
+        """يقطع كل اتصال قائم (keep-alive خامل أو طلب جارٍ) فوراً."""
+        with self._active_lock:
+            self._closing = True
+            sockets = list(self._active_sockets)
+        for sock in sockets:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                sock.close()
+            except OSError:
+                pass
+
+    def server_close(self) -> None:
+        self.close_active_connections()
+        super().server_close()
 
     def handle_error(self, request, client_address):
         # مهلة اتصال بطيء أو قطع مفاجئ من العميل حدث عادي هنا؛ لا
@@ -519,7 +592,14 @@ def _make_handler(server: BridgeServer):
             return status, payload, False
 
         def _respond(self, method: str) -> None:
-            status, payload, close = self._dispatch(method)
+            peer = self.client_address[0] if self.client_address else ""
+            if not is_loopback_peer(peer):
+                # دفاع في العمق: القبول يرفض غير المحلي أصلاً، لكن
+                # المعالج لا يخدم طلباً من عنوان غير loopback مهما
+                # وصل إليه (تدقيق 4.49.58).
+                status, payload, close = 403, {"error": "forbidden"}, True
+            else:
+                status, payload, close = self._dispatch(method)
             data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
             try:
                 self.send_response(status)

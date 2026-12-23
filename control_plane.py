@@ -25,6 +25,9 @@ UPLOAD_IN_PROGRESS = "upload_in_progress"
 UPLOAD_RESULT_UNKNOWN = "upload_result_unknown"
 UPLOAD_NOT_STARTED = "upload_not_started"
 UPLOAD_REJECTED = "upload_rejected"
+# Auth failure (401/403 credentials): circuit-break the cycle, do not
+# policy-hold or count an attempt against the item.
+AUTH_ERROR = "auth_error"
 MANUAL_RETRY_APPROVED = "manual_retry_approved"
 # حالات تنتظر قراراً بشرياً أو تحقيقاً: لا يجوز أن يمحوها تقليم العمر.
 PROTECTED_QUEUE_STATUSES = frozenset({

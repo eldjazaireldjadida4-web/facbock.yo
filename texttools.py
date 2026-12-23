@@ -245,9 +245,21 @@ def optimize_title(raw_title, page_name="", duration=0, prefix="", suffix="",
     if title != "Facebook Reel":  # البديل الافتراضي لا تُزال منه كلمات الحشو
         for pat in FILLER_PATTERNS:
             title = re.sub(pat, ' ', title, flags=re.IGNORECASE)
-        # إزالة الكلمات المتكررة المتتالية (شائع في عناوين الصفحات)
+        # إزالة الكلمات المتكررة المتتالية (شائع في عناوين الصفحات):
+        # التكرار الثنائي مشروع («هدف هدف» حماس مقصود) فيبقى، وما زاد
+        # عن مرتين متتاليتين يُقصّ إلى مرتين (4.49.58).
         words = title.split()
-        deduped = [w for i, w in enumerate(words) if i == 0 or w != words[i - 1]]
+        deduped = []
+        run_word = None
+        run_length = 0
+        for word in words:
+            if word.casefold() == run_word:
+                run_length += 1
+            else:
+                run_word = word.casefold()
+                run_length = 1
+            if run_length <= 2:
+                deduped.append(word)
         title = ' '.join(deduped)
         title = re.sub(r'\s+', ' ', title).strip(' -|،,.')
         # عنوان رقمي وحده ليس عنواناً (4.49.44): بلا هذا الفحص كان
@@ -359,6 +371,22 @@ def normalize_youtube_title(title):
 _COUNTER_TOKEN_RE = re.compile(
     r"(?<!\w)[0-9٠-٩۰-۹]+(?:[.,٫][0-9٠-٩۰-۹]+)?\s*"
     r"(?:[kKmMbB]|ألف|آلاف|مليون|ملايين|مليار|مليارات)(?!\w)")
+# رموز تقنية وحدها ليست عنواناً (4.49.58): دقة («1080p»، «720p HD»،
+# «1920x1080») أو جودة («HD»/«FHD»/«4K») أو حجم ملف («480KB»،
+# «1.5GB») — حروف وحداتها كانت تُحسب حروف عنوان فتمر حرفياً.
+# صيغ الإطارات ملتصقة بالدقة («1080p60»، «4K60»، «1920x1080px»،
+# «60fps») و«Full HD»/«FullHD»/«Ultra HD» كذلك (تدقيق 4.49.58
+# الثاني)؛ الرمز يُحذف وحده فالعنوان الحقيقي الحامل له يبقى صالحاً
+# («فيديو 1080p60 رائع») و«HDMI» لا يُمسّ بحدّ الكلمة الأخير.
+_TECH_TOKEN_RE = re.compile(
+    r"(?<!\w)(?:[0-9٠-٩۰-۹]{3,4}\s*[x×]\s*[0-9٠-٩۰-۹]{3,4}"
+    r"(?:px|p[0-9٠-٩۰-۹]+)?"
+    r"|[0-9٠-٩۰-۹]+(?:[.,٫][0-9٠-٩۰-۹]+)?\s*"
+    r"(?:p[0-9٠-٩۰-۹]+(?:fps)?|[pi]|kb|mb|gb|tb|fps)"
+    r"|(?:full|ultra)[\s-]?hd|hd|fhd|uhd|sd|hdr"
+    r"|[248]k(?:[0-9٠-٩۰-۹]+(?:fps)?)?)(?!\w)",
+    re.IGNORECASE)
+_TATWEEL = "ـ"
 
 
 def _has_title_letters(text):
@@ -366,9 +394,13 @@ def _has_title_letters(text):
     وحدها (معرّف مقطع أو عدّاد مشاهدات أو تاريخ، لاتينية أو عربية
     مشرقية ٠١٢٣) والترقيم والوسوم وحدها ليست عنواناً (4.49.44).
     والعدّاد وحده («480K»، «61K #Shorts»، «480 ألف») كذلك: حرف وحدته
-    لا يُحسب حرف عنوان (4.49.48)، أما «480K هدف رائع» فيبقى صالحاً."""
-    cleaned = _COUNTER_TOKEN_RE.sub(" ", _remove_hashtags(str(text or "")))
-    return any(char.isalpha() for char in cleaned)
+    لا يُحسب حرف عنوان (4.49.48)، أما «480K هدف رائع» فيبقى صالحاً.
+    والدقة/حجم الملف وحدهما («1080p»، «480KB») والتطويل وحده («ـــ»،
+    حرف في Unicode لكنه بلا معنى) ليست عنواناً أيضاً (4.49.58)."""
+    cleaned = _remove_hashtags(str(text or ""))
+    cleaned = _TECH_TOKEN_RE.sub(" ", cleaned)
+    cleaned = _COUNTER_TOKEN_RE.sub(" ", cleaned)
+    return any(char.isalpha() and char != _TATWEEL for char in cleaned)
 
 
 def normalize_generated_title(title):
@@ -410,6 +442,19 @@ GENERIC_TITLE_VALUES = frozenset({
     "log into facebook", "log in to facebook", "log in or sign up",
     "facebook", "content not found", "this content isn't available right now",
     "this content isn't available at the moment", "page not found",
+    # نصوص واجهة/دعوات مستقلة وحدها ليست عنواناً (4.49.58)؛ المطابقة
+    # تامة فالمركّب ذو الموضوع الحقيقي يبقى صالحاً («بث مباشر: مباراة
+    # الأهلي»، «شاهد الآن: هدف رائع»). «اشترك في القناة» دعوة خالصة
+    # بلا موضوع فعامة، أما مع موضوع («اشترك… لمشاهدة مباراة») فصالحة.
+    "watch now", "log in", "content unavailable", "share", "like",
+    "follow", "ريلز", "مقطع", "مباشر", "بث", "اشترك", "اشترك الآن",
+    "اشترك الان", "اشترك في القناة", "تابعنا", "تابعونا", "شاهد الآن",
+    "شاهد الان",
+    # دعوات/حالة بث خالصة أخرى (تدقيق 4.49.58 الثاني)؛ المطابقة تامة
+    # فالعنوان الحقيقي الحامل لها مع موضوع يبقى صالحاً («مباشر الآن:
+    # مباراة الأهلي»، «بث حي لمباراة الأهلي»).
+    "اشترك الآن في القناة", "اشترك الان في القناة", "share this video",
+    "live now", "مباشر الآن", "مباشر الان", "بث حي",
 })
 
 
@@ -434,7 +479,12 @@ def is_generic_title(title):
         return True
     if _PLACEHOLDER_TITLE_RE.search(text):
         return True
-    return text.casefold().strip(" -|،.·#") in GENERIC_TITLE_VALUES
+    # مقارنة بلا وسوم/تطويل/ترقيم طرفي: «Watch now!» و«Watch now
+    # #Shorts» و«ريلـــز» عامة كأصلها (4.49.58).
+    normalized = _remove_hashtags(text).replace(_TATWEEL, "")
+    normalized = re.sub(r"\s+", " ", normalized).casefold()
+    normalized = normalized.strip(" -|،.·#*!?؟:؛…\"'«»()[]")
+    return normalized in GENERIC_TITLE_VALUES
 
 
 def _youtube_tag_cost(tag):

@@ -51,6 +51,70 @@ class TranscriptionCancelled(Exception):
     pass
 
 
+def _package_dir_has_submodule(package_dir: Path) -> bool:
+    """هل في مجلد الحزمة وحدة فرعية حقيقية غير __init__ نفسه؟"""
+    try:
+        children = list(package_dir.iterdir())
+    except OSError:
+        return False
+    for child in children:
+        if child.is_dir():
+            if (child / "__init__.py").is_file():
+                return True
+        elif child.suffix in (".py", ".pyc", ".pyd", ".so") and not child.name.startswith(
+            "__init__."
+        ):
+            return True
+    return False
+
+
+def _spec_looks_installed(spec, *, require_package: bool = False) -> bool:
+    """تحقق سلامة خفيف من spec قبل إعلان الوحدة «متاحة».
+
+    مجلد فارغ باسم الحزمة على مسار البحث ينتج spec حزمة نطاق
+    (namespace) بلا origin، وكان يُبلَّغ متاحاً ثم يفشل أول استيراد.
+    لذلك: الحزمة الحقيقية origin لها ملف __init__ موجود فعلاً ومعه
+    وحدة فرعية واحدة على الأقل، والوحدة المفردة origin لها ملف موجود.
+    أصل داخل أرشيف zip/pyz يُقبل كما هو (لا ملف مفرد على القرص).
+    """
+    if spec is None:
+        return False
+    origin = getattr(spec, "origin", None)
+    locations = getattr(spec, "submodule_search_locations", None)
+    if origin in ("built-in", "frozen"):
+        return not require_package
+    if isinstance(origin, str) and any(
+        part.endswith((".zip", ".pyz", ".egg"))
+        for part in Path(origin).parts
+    ):
+        return True
+    if locations is not None:
+        try:
+            location_list = [str(loc) for loc in locations]
+        except TypeError:
+            return False
+        if not location_list:
+            return False
+        if not origin:
+            # حزمة نطاق بلا __init__: faster_whisper ليست كذلك شرعياً،
+            # فهي مجلد فارغ/بقايا تثبيت؛ غيرها يُقبل إن حمل وحدات فعلية.
+            if require_package:
+                return False
+            return any(
+                _package_dir_has_submodule(Path(loc)) for loc in location_list
+            )
+        origin_path = Path(origin)
+        if not origin_path.is_file():
+            return False
+        if require_package and not origin_path.name.startswith("__init__."):
+            return False
+        return _package_dir_has_submodule(origin_path.parent)
+    # وحدة مفردة (ملف .py أو امتداد): لا تصلح بديلاً عن حزمة مطلوبة.
+    if require_package or not origin:
+        return False
+    return Path(origin).is_file()
+
+
 # نموذج واحد فقط يُحفظ: كل وزن يستهلك مئات الميغابايت، والاحتفاظ باثنين لا
 # يخدم إلا تبديلاً يدوياً نادراً.
 def transcription_runtime_status() -> dict:
@@ -64,7 +128,9 @@ def transcription_runtime_status() -> dict:
             # وحدة مكسورة/جزئية في sys.modules بلا __spec__ تجعل
             # find_spec يرفع ValueError؛ فحص الجاهزية يجب ألا ينهار بها.
             spec = None
-        if spec is None:
+        if not _spec_looks_installed(
+            spec, require_package=(name == "faster_whisper")
+        ):
             missing.append(name)
     available = not missing
     return {

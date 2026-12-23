@@ -1,6 +1,6 @@
 """
 ╔══════════════════════════════════════════════════════════════╗
-║   FB → YouTube Uploader  v4.49.57 PRO — Reliable Core      ║
+║   FB → YouTube Uploader  v4.49.58 PRO — Reliable Core      ║
 ║   سجل رفع آمن • سحب أوضح • إعدادات اعتماديات موحّدة         ║
 ╚══════════════════════════════════════════════════════════════╝
 """
@@ -41,8 +41,10 @@ from upload_pipeline import (
     YT_CATEGORIES,
     _backoff_seconds,
     duration_ok,
+    commit_publish_time,
     finalize_video,
     next_publish_time,
+    peek_publish_time,
     upload_video,
     validate_media,
 )
@@ -176,6 +178,7 @@ from control_plane import (
     youtube_video_belongs_to_current_channel,
     remove_queue_item,
     upsert_queue_item,
+    AUTH_ERROR,
     PROTECTED_QUEUE_STATUSES,
     UPLOAD_RESULT_UNKNOWN,
     UPLOAD_REJECTED,
@@ -334,6 +337,7 @@ from texttools import (AR_STOPWORDS, BIDI_OVERRIDE_CHARS, EDGE_SEPARATORS,
                        sanitize_public_text)
 
 __all__ = [
+    "next_publish_time", "peek_publish_time", "commit_publish_time",
     "CHANNEL_LIMIT_REASONS", "FACEBOOK_HOSTS", "NON_RETRYABLE_STATUSES",
     "QUOTA_REASONS", "RETRYABLE_REASONS", "_http_reason", "_http_status",
     "_safe_normalize_channel_url", "classify_upload_error",
@@ -554,6 +558,7 @@ def save_accounts(accounts):
 
 ID_FILE_MAX_ENTRIES = 100_000   # سقف ملفات المعرفات قبل تقليم الأقدم (v4.48.5)
 _ID_SET_CACHE = {}
+_ID_SET_CACHE_STAMPS = {}
 
 
 def _trim_id_file(path, max_entries=ID_FILE_MAX_ENTRIES):
@@ -583,14 +588,28 @@ def _trim_id_file(path, max_entries=ID_FILE_MAX_ENTRIES):
         logging.exception("تعذر تقليم ملف المعرفات %s", os.path.basename(path))
 
 
+def _id_file_stamp(path):
+    try:
+        stat = os.stat(path)
+    except OSError:
+        return None
+    return (stat.st_mtime_ns, stat.st_size)
+
+
 def _load_id_set(path):
     if not os.path.exists(path):
+        _ID_SET_CACHE.pop(path, None)
+        _ID_SET_CACHE_STAMPS.pop(path, None)
         return set()
     if os.path.islink(path):
         raise RuntimeError(f"{os.path.basename(path)} is a symbolic link; no upload was started.")
     restrict_file_permissions(path)
+    stamp = _id_file_stamp(path)
     cached = _ID_SET_CACHE.get(path)
-    if cached is not None:
+    # An external edit (mtime/size change) must invalidate the cache,
+    # or seen/uploaded IDs go stale forever.
+    if cached is not None and stamp is not None \
+            and _ID_SET_CACHE_STAMPS.get(path) == stamp:
         return set(cached)
     try:
         with open(path, "r", encoding="utf-8") as source:
@@ -600,6 +619,7 @@ def _load_id_set(path):
     if any("\n" in value or "\r" in value for value in values):
         raise RuntimeError(f"{os.path.basename(path)} contains invalid records; no upload was started.")
     _ID_SET_CACHE[path] = frozenset(values)
+    _ID_SET_CACHE_STAMPS[path] = _id_file_stamp(path)
     return set(values)
 
 def _append_id(path, vid):
@@ -617,7 +637,12 @@ def _append_id(path, vid):
         raise RuntimeError(f"Could not securely update {os.path.basename(path)}.") from error
     cached = _ID_SET_CACHE.get(path)
     _ID_SET_CACHE[path] = frozenset((cached or set()) | {value})
+    _ID_SET_CACHE_STAMPS[path] = _id_file_stamp(path)
     _trim_id_file(path)
+    # Trimming rewrites the file; drop the cache so the next load re-reads.
+    if _id_file_stamp(path) != _ID_SET_CACHE_STAMPS.get(path):
+        _ID_SET_CACHE.pop(path, None)
+        _ID_SET_CACHE_STAMPS.pop(path, None)
     return True
 
 def load_uploaded_ids():
@@ -642,9 +667,21 @@ def _maybe_compact_receipts():
         logging.exception("تعذر أرشفة إيصالات الرفع القديمة؛ استُمر التشغيل بالسجل الكامل")
 
 
-def _clear_shorts_marker(shorts_source_id):
-    """يحذف علامة Shorts من قائمة الانتظار بعد نتيجة محسومة."""
+def _clear_shorts_marker(shorts_source_id, failed_q=None):
+    """يحذف علامة Shorts من قائمة الانتظار بعد نتيجة محسومة.
+
+    When the cycle's live failed_q is passed, the marker is removed from
+    that list (and saved with the whole remainder) instead of reloading
+    from disk — a disk reload + save would erase unprocessed items and
+    the cycle's final save would resurrect/erase the marker.
+    """
     try:
+        if failed_q is not None:
+            updated = remove_queue_item(failed_q, shorts_source_id)
+            if updated != list(failed_q):
+                failed_q[:] = updated
+                save_failed_queue(failed_q)
+            return
         queue = load_failed_queue()
         updated = remove_queue_item(queue, shorts_source_id)
         if updated != queue:
@@ -916,8 +953,51 @@ def bump_daily_uploads(stats):
     daily["uploaded"] = _non_negative_int(daily.get("uploaded")) + 1
     stats["daily"] = daily
 
+def _normalize_state(state):
+    """Coerce known nested state fields to their schema; never crash.
+
+    A hand-edited/corrupt state.json with e.g. {"ai_cache": [...]} or
+    {"title_fingerprints": {...}} used to crash the cycle mid-item.
+    Unknown keys are preserved untouched.
+    """
+    if not isinstance(state, dict):
+        return {}
+    state = dict(state)
+    for key in ("title_fingerprints", "content_sha256"):
+        value = state.get(key)
+        if value is not None:
+            state[key] = ([str(v) for v in value if isinstance(v, (str, int, float))]
+                          if isinstance(value, list) else [])
+    frames = state.get("video_frame_fingerprints")
+    if frames is not None:
+        cleaned = []
+        if isinstance(frames, list):
+            for entry in frames:
+                if isinstance(entry, dict) and isinstance(entry.get("frames"), list):
+                    cleaned.append(entry)
+        state["video_frame_fingerprints"] = cleaned
+    cache = state.get("ai_cache")
+    if cache is not None:
+        state["ai_cache"] = (
+            {str(k): v for k, v in cache.items() if isinstance(v, dict)}
+            if isinstance(cache, dict) else {})
+    stats = state.get("video_stats")
+    if stats is not None and not isinstance(stats, dict):
+        state["video_stats"] = {}
+    for key in ("next_publish_at", "youtube_uploads_date",
+                "last_summary_date"):
+        value = state.get(key)
+        if value is not None and not isinstance(value, str):
+            state[key] = str(value) if isinstance(value, (int, float)) else ""
+    if "youtube_uploads_used" in state:
+        state["youtube_uploads_used"] = _non_negative_int(
+            state.get("youtube_uploads_used"))
+    return state
+
+
 def load_state():
-    return _read_json(STATE_FILE, {}, expected_type=dict, fail_closed=True)
+    return _normalize_state(
+        _read_json(STATE_FILE, {}, expected_type=dict, fail_closed=True))
 
 def save_state(state):
     _write_json(STATE_FILE, state)
@@ -941,8 +1021,28 @@ def load_failed_queue():
         if "failed_at" in entry:
             try:
                 entry["failed_at"] = float(entry["failed_at"])
+                if not math.isfinite(entry["failed_at"]):
+                    entry.pop("failed_at", None)
             except (TypeError, ValueError):
                 entry.pop("failed_at", None)
+        # Wrong-type scalar fields (dict/list from a hand edit) crash
+        # string handling deep in the cycle; coerce/drop them on load.
+        for field in ("id", "url", "page", "title_hint", "last_error",
+                      "upload_title", "upload_account", "upload_privacy",
+                      "scheduled_for", "shorts_of", "failure_reason",
+                      "upload_error"):
+            if field in entry and not isinstance(entry[field], str):
+                value = entry[field]
+                entry[field] = (str(value) if isinstance(
+                    value, (int, float)) and not isinstance(value, bool)
+                    else "")
+        if "duration" in entry:
+            duration = _known_duration(entry)
+            if duration is None:
+                entry.pop("duration", None)
+            else:
+                entry["duration"] = duration
+        entry.pop("retry", None)
         normalized.append(entry)
     return deduplicate_queue_items(normalized)
 
@@ -975,15 +1075,20 @@ def append_history(record):
     for key in ("url", "error", "title", "caption", "previous_title"):
         if isinstance(record.get(key), str):
             record[key] = redact_sensitive_text(record[key])[:2000]
-    try:
-        line = json.dumps(record, ensure_ascii=False, allow_nan=False,
-                          default=str) + "\n"
-    except (TypeError, ValueError):
-        record = {k: (str(v)[:500] if not isinstance(
-            v, (str, int, float, bool, type(None))) else v)
-            for k, v in record.items()}
-        line = json.dumps(record, ensure_ascii=False, allow_nan=False,
-                          default=str) + "\n"
+    def _sanitize(value):
+        if isinstance(value, float):
+            return value if math.isfinite(value) else str(value)
+        if isinstance(value, dict):
+            return {str(k): _sanitize(v) for k, v in value.items()}
+        if isinstance(value, (list, tuple)):
+            return [_sanitize(v) for v in value]
+        if isinstance(value, (str, int, bool, type(None))):
+            return value
+        return str(value)[:500]
+
+    record = _sanitize(record)
+    line = json.dumps(record, ensure_ascii=False, allow_nan=False,
+                      default=str) + "\n"
     with _HISTORY_LOCK:
         _rotate_history_if_needed()
         try:
@@ -1138,25 +1243,28 @@ def _known_duration(item):
 def sort_shorts_first(items):
     """القصيرة أولاً عند معرفة المدة؛ المجهولة أخيراً، والترتيب ثابت.
 
-    إعادة ترتيب معالجة فقط: لا حذف ولا دمج، فبوابات الحقوق والمراجعة
-    ومنع التكرار تعمل على كل عنصر كما هي مهما كان موضعه.
+    Age-weighted: an item waiting >1 day advances ahead of fresh items,
+    and each additional day of waiting advances it further (age tier is
+    the primary key), so fresh shorts can never starve a long/unknown
+    item until the age prune deletes it. Within one age tier the
+    shortest known duration still goes first. Reordering only: rights,
+    review and dedupe gates run on every item wherever it lands.
     """
     now = time.time()
 
     def key(it):
-        # Aging: retries waiting >1 day go first so fresh shorts cannot
-        # starve long/unknown items until prune deletes them.
         try:
-            aged = float(it.get("failed_at") or 0) < now - 86400 and bool(it.get("failed_at"))
+            failed_at = float(it.get("failed_at") or 0)
         except (TypeError, ValueError):
-            aged = False
+            failed_at = 0.0
+        age_days = (now - failed_at) / 86400.0 if failed_at > 0 else 0.0
+        tier = int(age_days) if age_days > 1 else 0
         duration = _known_duration(it)
-        return (0 if aged else 1,
+        return (-tier,
                 0 if duration is not None else 1,
                 duration or 0.0)
 
     return sorted(items, key=key)
-
 
 def filter_new_reels(links, uploaded_ids, seen_ids, queued_ids):
     """يوحّد صيغ روابط فيسبوك ويستبعد العناصر التي رُفعت أو دخلت الطابور سابقاً."""
@@ -1362,6 +1470,13 @@ def fetch_channel_video_index(youtube, account_key="", force=False, log_cb=None)
             log_cb(f"فُحص سجل القناة: {len(entries)} فيديوً للمقارنة مع المحتوى الجديد.")
         return result["videos"]
     except Exception as error:
+        if _is_definitive_youtube_auth_failure(error):
+            # Dead credentials must reach the caller so it can trip the
+            # youtube_auth_required breaker; serving the stale index
+            # here hid the failure and watch mode looped undiagnosed.
+            # Not recorded in _channel_index_fail: after re-auth the
+            # next cycle must retry the API immediately.
+            raise
         if same_cached:
             _channel_index_fail.update({"account": str(account_key), "at": time.time()})
             if log_cb:
@@ -1479,8 +1594,18 @@ def _daily_upload_limit_from_config(cfg):
 # ════════════════════════════════════════════════════
 # QUOTA MANAGER — حصة الرفع المشتركة لمشروع Google Cloud
 # ════════════════════════════════════════════════════
+_QUOTA_LOCK = threading.RLock()
+
+
 class QuotaManager:
-    """يتتبع طلبات videos.insert في عداد واحد مشترك بين حسابات OAuth للمشروع."""
+    """يتتبع طلبات videos.insert في عداد واحد مشترك بين حسابات OAuth للمشروع.
+
+    Every operation re-reads state from disk under a shared lock and
+    merges (max) instead of trusting a stale in-memory copy, so two
+    managers/processes cannot lose each other's registrations. The
+    stored date never moves backwards: a future-dated state (clock
+    rollback) keeps its date and count rather than resetting quota.
+    """
 
     COST_UPLOAD = 1
 
@@ -1493,24 +1618,48 @@ class QuotaManager:
         self.account = account
         self._k_used = "youtube_uploads_used"
         self._k_date = "youtube_uploads_date"
-        state = load_state()
+        self.date = ""
+        self.used = 0
+        with _QUOTA_LOCK:
+            state = load_state()
+            today = pt_now().date().isoformat()
+            if self._k_used in state and self._k_date in state:
+                self._merge_disk_locked(state, today)
+            else:
+                migrated = self._migrate_legacy_usage(state, today)
+                self.date = today
+                self.used = migrated
+                if migrated and self.log_cb:
+                    self.log_cb(f"نُقل عداد الرفع السابق إلى الحصة المشتركة: {migrated} / {self.daily_limit}")
+            self._persist_locked()
+
+    @staticmethod
+    def _valid_date(value):
+        text = str(value or "")
+        return text if re.fullmatch(r"\d{4}-\d{2}-\d{2}", text) else ""
+
+    def _merge_disk_locked(self, state, today):
+        """Merge disk state into memory; date/used only move forward."""
+        disk_date = self._valid_date(state.get(self._k_date))
+        disk_used = _non_negative_int(state.get(self._k_used))
+        latest = max(today, self.date or "", disk_date)
+        if latest == disk_date and disk_date:
+            # Disk is at least as new as memory: adopt its count, but
+            # never drop registrations this instance already made today.
+            self.used = max(disk_used,
+                            self.used if self.date == disk_date else 0)
+        elif latest == today and today > (self.date or "") and today > disk_date:
+            # Genuinely a new day everywhere: reset.
+            self.used = 0
+            if self.date and self.log_cb:
+                self.log_cb("بدأ يوم جديد بتوقيت المحيط الهادئ — صُفّر عداد الرفع للمشروع")
+        # else: memory date is the latest; keep memory count.
+        self.date = latest
+        return state
+
+    def _sync_locked(self):
         today = pt_now().date().isoformat()
-        if self._k_used in state and self._k_date in state:
-            self.date = state.get(self._k_date, "")
-            try:
-                # بلا قصّ على الحد: قصّ العداد عند التحميل ثم حفظه كان يجعل
-                # خفض الحد وإعادته يفتح مقاعد استُهلكت فعلاً.
-                # Future-dated state (clock rollback) keeps its count:
-                # resetting would bypass the quota.
-                self.used = max(0, int(state.get(self._k_used, 0))) if self.date >= today else 0
-            except (TypeError, ValueError):
-                self.used = 0
-        else:
-            self.used = self._migrate_legacy_usage(state, today)
-            if self.used and self.log_cb:
-                self.log_cb(f"نُقل عداد الرفع السابق إلى الحصة المشتركة: {self.used} / {self.daily_limit}")
-        self.date = today
-        self._persist()
+        return self._merge_disk_locked(load_state(), today)
 
     @staticmethod
     def _migrate_legacy_usage(state, today):
@@ -1532,51 +1681,71 @@ class QuotaManager:
             migrated += old_units // LEGACY_UPLOAD_COST_UNITS
         return migrated
 
-    def _persist(self):
+    def _persist_locked(self):
+        # Re-read before writing so other keys / a newer quota state
+        # written by another manager are never clobbered backwards.
         state = load_state()
+        disk_date = self._valid_date(state.get(self._k_date))
+        if disk_date > self.date:
+            self.date = disk_date
+            self.used = max(self.used, _non_negative_int(state.get(self._k_used)))
+        elif disk_date == self.date:
+            self.used = max(self.used, _non_negative_int(state.get(self._k_used)))
         state[self._k_date] = self.date
         state[self._k_used] = self.used
         save_state(state)
 
+    def _persist(self):
+        with _QUOTA_LOCK:
+            self._persist_locked()
+
     def _refresh(self):
-        today = pt_now().date().isoformat()
-        if self.date != today:
-            self.date, self.used = today, 0
-            self._persist()
-            if self.log_cb:
-                self.log_cb("بدأ يوم جديد بتوقيت المحيط الهادئ — صُفّر عداد الرفع للمشروع")
+        with _QUOTA_LOCK:
+            self._sync_locked()
+            self._persist_locked()
+
+    @staticmethod
+    def _count(count):
+        try:
+            return max(1, int(count))
+        except (TypeError, ValueError):
+            return 1
 
     def can_afford(self, count=1):
-        self._refresh()
-        try:
-            count = max(1, int(count))
-        except (TypeError, ValueError):
-            count = 1
-        return self.used + count <= self.daily_limit
+        with _QUOTA_LOCK:
+            self._sync_locked()
+            return self.used + self._count(count) <= self.daily_limit
 
     def register(self, count=1):
-        self._refresh()
-        try:
-            count = max(1, int(count))
-        except (TypeError, ValueError):
-            count = 1
-        self.used += count
-        self._persist()
+        with _QUOTA_LOCK:
+            self._sync_locked()
+            self.used += self._count(count)
+            self._persist_locked()
 
     def refund(self, count=1):
         """يعيد مقعداً حُجز لرفع لم يبدأ فعلياً."""
-        self._refresh()
-        try:
-            count = max(1, int(count))
-        except (TypeError, ValueError):
-            count = 1
-        self.used = max(0, self.used - count)
-        self._persist()
+        with _QUOTA_LOCK:
+            self._sync_locked()
+            self.used = max(0, self.used - self._count(count))
+            # Persist directly: _persist_locked max-merges with disk and
+            # would undo the refund, so write the refunded value while
+            # still refusing to move the date backwards.
+            state = load_state()
+            disk_date = self._valid_date(state.get(self._k_date))
+            if disk_date > self.date:
+                # A newer day appeared after sync; its count is not ours
+                # to refund against.
+                self.date = disk_date
+                self.used = _non_negative_int(state.get(self._k_used))
+            state[self._k_date] = self.date
+            state[self._k_used] = self.used
+            save_state(state)
 
     def mark_exhausted(self):
-        self._refresh()
-        self.used = self.daily_limit
-        self._persist()
+        with _QUOTA_LOCK:
+            self._sync_locked()
+            self.used = max(self.used, self.daily_limit)
+            self._persist_locked()
 
     def seconds_until_reset(self):
         now = pt_now()
@@ -1598,8 +1767,14 @@ def load_ai_keys():
     return ai_client.load_ai_keys(AI_KEYS_FILE, _read_json)
 
 def save_ai_keys(keys):
-    ai_client.save_ai_keys(keys, AI_KEYS_FILE, _write_json,
-                           harden=_harden_secret_file)
+    """Persist AI keys; failure is logged, never fatal to a cycle."""
+    try:
+        ai_client.save_ai_keys(keys, AI_KEYS_FILE, _write_json,
+                               harden=_harden_secret_file)
+        return True
+    except Exception:
+        logging.exception("تعذر حفظ مفاتيح Gemini؛ تستمر الدورة دون حفظ حالة المفاتيح")
+        return False
 
 def ai_mark_exhausted(keys, index, reason=""):
     ai_client.ai_mark_exhausted(keys, index, reason, AI_KEYS_FILE, _write_json,
@@ -1621,9 +1796,17 @@ def gemini_generate(prompt, model, log_cb=None, max_tokens=700):
 
     يعيد (النص، المفاتيح المحدّثة) أو (None، المفاتيح) إذا استُنفدت كلها.
     """
-    return ai_client.gemini_generate(
-        prompt, model, AI_KEYS_FILE, _read_json, _write_json,
-        log_cb=log_cb, max_tokens=max_tokens, harden=_harden_secret_file)
+    try:
+        return ai_client.gemini_generate(
+            prompt, model, AI_KEYS_FILE, _read_json, _write_json,
+            log_cb=log_cb, max_tokens=max_tokens, harden=_harden_secret_file)
+    except Exception:
+        # Includes save_ai_keys failures inside ai_client: AI metadata is
+        # optional, a key-store write error must not kill the cycle.
+        logging.exception("تعذر توليد بيانات Gemini؛ تستمر الدورة بنص المصدر")
+        if log_cb:
+            log_cb("تعذر توليد بيانات Gemini؛ سيُستخدم نص المصدر.")
+        return None, []
 
 def ai_generate_metadata(raw_title, raw_desc, page_name, duration, model,
                          style_name, log_cb=None, performance_hint="", transcript_text="",
@@ -1691,6 +1874,10 @@ def send_cycle_summary(ctx, settings, stats, log_cb=None):
 
 _bridge_server = None
 _bridge_server_key = None
+# Set only by an explicit --bridge (force_enable) start in this process:
+# the token provider then authenticates even when BRIDGE.ENABLED=false,
+# instead of denying every request (or worse, running unauthenticated).
+_bridge_force_enabled = False
 _bridge_state_lock = threading.Lock()
 _bridge_dry_run_active = False
 # تقدم الدورة الجارية لعرضه في /status: مرحلة وفهرس وآخر سطر سجل منقّح.
@@ -1965,6 +2152,14 @@ def _reload_config_fresh():
     بايتات config.ini — طلب GET /status لا يغيّر شيئاً على القرص.
     الاسترداد من النسخ الاحتياطية يبقى لقراءة بدء التشغيل فقط.
     """
+    cfg, _error = _reload_config_fresh_checked()
+    return cfg
+
+
+def _reload_config_fresh_checked():
+    """Reload config; return (cfg, error). On error cfg is the stale copy
+    and error is non-empty — security-sensitive callers (bridge token)
+    must fail closed instead of trusting the stale copy."""
     global config, _config_reload_error
     with _config_reload_lock:
         try:
@@ -1976,10 +2171,10 @@ def _reload_config_fresh():
                 "دون أي تعديل على الملف.",
                 redact_sensitive_text(str(error))[:200],
             )
-            return config
+            return config, _config_reload_error
         _config_reload_error = ""
         config = cfg
-        return cfg
+        return cfg, ""
 
 
 def _queue_alert_threshold(cfg=None):
@@ -2006,14 +2201,33 @@ def _duplicate_review_count():
         return None
 
 
+def _bridge_token_strong(token):
+    """Rotated tokens must meet the same bar as at startup: >=24 chars,
+    printable ASCII without spaces. Anything weaker is treated as
+    revoked/denied, never accepted as a live credential."""
+    text = str(token or "").strip()
+    return (len(text) >= 24
+            and all(0x21 <= ord(char) <= 0x7E for char in text))
+
+
 def _bridge_token_provider():
-    cfg = _reload_config_fresh()
+    cfg, reload_error = _reload_config_fresh_checked()
+    if reload_error:
+        # Fail closed: a config that cannot be re-read may have revoked
+        # or rotated the token; the stale in-memory copy must not
+        # keep authenticating.
+        return ""
     try:
-        if not cfg.getboolean("BRIDGE", "ENABLED", fallback=False):
-            return ""
+        enabled = cfg.getboolean("BRIDGE", "ENABLED", fallback=False)
     except Exception:
         return ""
-    return cfg.get("BRIDGE", "TOKEN", fallback="").strip()
+    if not enabled and not _bridge_force_enabled:
+        return ""
+    try:
+        token = cfg.get("BRIDGE", "TOKEN", fallback="").strip()
+    except Exception:
+        return ""
+    return token if _bridge_token_strong(token) else ""
 
 
 def _bridge_status_payload(is_busy_cb=None):
@@ -2179,14 +2393,15 @@ def sync_bridge_server(is_busy_cb=None, log_cb=None, force_enable=False):
     معطّل افتراضياً، ويرفض البدء برمز قصير. إعادة النداء بالإعدادات نفسها
     لا تفعل شيئاً؛ أي تغيير في التفعيل/المنفذ/الرمز يعيد التشغيل.
     """
-    global _bridge_server, _bridge_server_key
+    global _bridge_server, _bridge_server_key, _bridge_force_enabled
     settings = bridge_settings_from_config()
     enabled = bool(settings["enabled"] or force_enable)
     # Token rotation/disable revokes via token_provider on every
     # request, so the key no longer needs the token (no restart, and
     # the separate autostart process revokes too).
-    key = (enabled, settings["port"])
+    key = (enabled, settings["port"], bool(force_enable))
     with _bridge_state_lock:
+        _bridge_force_enabled = bool(force_enable and enabled)
         if _bridge_server is not None and _bridge_server.running and key == _bridge_server_key:
             return _bridge_server, None
         if _bridge_server is not None:
@@ -2194,6 +2409,7 @@ def sync_bridge_server(is_busy_cb=None, log_cb=None, force_enable=False):
             _bridge_server = None
             _bridge_server_key = None
         if not enabled:
+            _bridge_force_enabled = False
             return None, None
         errors = bridge_module.bridge_config_errors(True, settings["port"], settings["token"])
         if errors:
@@ -2218,8 +2434,9 @@ def sync_bridge_server(is_busy_cb=None, log_cb=None, force_enable=False):
 
 
 def stop_bridge_server():
-    global _bridge_server, _bridge_server_key
+    global _bridge_server, _bridge_server_key, _bridge_force_enabled
     with _bridge_state_lock:
+        _bridge_force_enabled = False
         if _bridge_server is not None:
             _bridge_server.stop()
             _bridge_server = None
@@ -3428,6 +3645,49 @@ def release_rights_holds_for_auto_mode(items, settings):
 # ════════════════════════════════════════════════════
 # MAIN APP (V4.0 PRO — WATCH MODE)
 # ════════════════════════════════════════════════════
+def _is_auth_failure(error):
+    """True for credential/auth failures that must circuit-break a cycle.
+
+    Covers HttpError 401/403, google-auth RefreshError (by class name,
+    avoiding a hard import cycle in tests), and invalid_grant-style
+    messages. Facebook session errors are handled separately.
+    """
+    if error is None:
+        return False
+    if isinstance(error, PipelineFailure):
+        # A pipeline failure already carries its classified code; its
+        # cause text must not be re-scanned. A Facebook download 401
+        # ("HTTP Error 401: Unauthorized" from yt-dlp) is a download
+        # failure, not dead YouTube credentials.
+        return str(error.code) in (AUTH_ERROR, "youtube_auth_required")
+    status = _http_status(error)
+    if status in (401, 403):
+        return True
+    if type(error).__name__ in ("RefreshError", "TransportError") and \
+            "auth" in type(error).__module__:
+        return True
+    text = f"{type(error).__name__}: {error}".lower()
+    return any(marker in text for marker in (
+        "invalid_grant", "unauthorized", "authentication failed",
+        "auth_error", "credentials have been revoked",
+        "token has been expired or revoked"))
+
+
+def _is_definitive_youtube_auth_failure(error):
+    """Auth failure that must trip the breaker, excluding quota/rate 403s.
+
+    A bare 403 can be quotaExceeded or rateLimitExceeded, which are
+    not dead credentials; classify_upload_error separates those reasons
+    before its generic 403-is-auth rule.
+    """
+    status = _http_status(error)
+    if status == 401:
+        return True
+    if status == 403:
+        return classify_upload_error(error) == "auth"
+    return _is_auth_failure(error)
+
+
 class App:
     # دالة الإنهاء الجبري عند الإغلاق أثناء عمل عامل؛ قابلة للاستبدال في الاختبارات.
     _exit_fn = staticmethod(os._exit)
@@ -3633,7 +3893,10 @@ class App:
     def _collect_ui_values(self):
         """يجمع كل قيم الواجهة الحالية في قاموس (القسم، المفتاح) → قيمة."""
         b = lambda var: "true" if var.get() else "false"
-        g = lambda w: w.get()
+        # PEntry.val() تُرجع "" حين النص الظاهر مجرد placeholder
+        # (مثل CREDIT_LINE «مثال: تابعونا…»)؛ get() كانت تحفظ المثال
+        # نفسه قيمةً حقيقية في config.ini.
+        g = lambda w: w.val() if hasattr(w, "val") else w.get()
         return {
             ("SETTINGS", "VIDEO_DIRECTORY"): self.video_directory_e.get().strip(),
             ("SETTINGS", "CLIENT_SECRETS_FILE"): self.client_secrets_e.get().strip(),
@@ -3653,7 +3916,8 @@ class App:
             ("WATCH", "AUTO_START"): b(self.autostart_var),
             ("STUDIO", "TITLE_PREFIX"): g(self.title_prefix_e),
             ("STUDIO", "TITLE_SUFFIX"): g(self.title_suffix_e),
-            ("STUDIO", "CATEGORY"): YT_CATEGORIES.get(self.cat_var.get(), "25"),
+            ("STUDIO", "CATEGORY"): YT_CATEGORIES.get(
+                self.cat_var.get(), str(self.cat_var.get() or "25")),
             ("STUDIO", "TITLE_OPTIMIZE"): b(self.title_opt_var),
             ("STUDIO", "PRESERVE_FACEBOOK_TITLE"): b(self.preserve_facebook_title_var),
             ("STUDIO", "OMIT_SOURCE_PAGE_NAME_FROM_TITLE"): b(self.omit_source_page_name_var),
@@ -3765,11 +4029,41 @@ class App:
             parent=self.root,
         )
 
+    def _note_side_saved_values(self, values):
+        """يحدّث خط الأساس بعد حفظ جانبي ناجح لمفاتيحه فقط.
+
+        بلا هذا يبقى خط الأساس أقدم من القيمة المحفوظة جانبياً، فيبدو
+        الحقل «معدّلاً» في الحفظ الرئيسي التالي ويدهس أي تعديل خارجي
+        أحدث على القرص رغم أن المستخدم لم يمسّه منذ الحفظ الجانبي.
+        مفاتيح خارج خط الأساس (PROXY مثلاً) لا تُضاف؛ تعديلات واجهة
+        غير محفوظة في مفاتيح أخرى تبقى ظاهرة كتعديلات.
+        """
+        baseline = getattr(self, "_ui_values_baseline", None)
+        if isinstance(baseline, dict) and baseline:
+            for key, value in values.items():
+                if key in baseline:
+                    baseline[key] = value
+
     def _save_ui_settings(self):
         try:
+            collected = self._collect_ui_values()
+            baseline = getattr(self, "_ui_values_baseline", None)
+            if isinstance(baseline, dict) and baseline:
+                # Write only keys the user actually changed since load.
+                # Writing every collected value clobbered newer external
+                # edits (e.g. a rotated bridge token/enabled/autostart
+                # changed on disk while the GUI was open).
+                values = {
+                    key: value for key, value in collected.items()
+                    if not _ui_values_equal(baseline.get(key), value, key)
+                }
+            else:
+                values = collected
             saved = save_ui_values(
-                self._collect_ui_values(), os.path.join(APP_DIRECTORY, "config.ini")
+                values, os.path.join(APP_DIRECTORY, "config.ini")
             )
+            if saved:
+                self._ui_values_baseline = dict(collected)
             if not saved:
                 self._log("تعذر حفظ الإعدادات في config.ini؛ لم يبدأ التشغيل.")
                 return False
@@ -3814,6 +4108,7 @@ class App:
             config.set("WATCH", "PROXY", proxy)
             config.set("WATCH", "NETWORK_PREFLIGHT_TIMEOUT", str(timeout))
             self.facebook_proxy_var.set(proxy)
+            self._note_side_saved_values(values)
             self._log("حُفظت إعدادات Facebook والشبكة؛ سيستخدمها الاختبار والدورة التالية.")
         else:
             self._log("تعذر حفظ إعدادات Facebook في config.ini.")
@@ -3861,24 +4156,25 @@ class App:
                 pass
 
         def choice(var, v, options):
-            if v in options:
-                var.set(v)
+            # Unknown values are preserved as-is instead of being reset
+            # to a default on the next save (account/category/model/
+            # logo choices written by a newer version or by hand).
+            var.set(v)
 
         def onoff(var, v):
-            var.set(str(v).lower() in ("1", "true", "yes"))
+            # Same semantics as configparser.getboolean.
+            var.set(str(v).strip().lower() in ("1", "true", "yes", "on"))
 
         for (section, key), v in values.items():
             try:
                 if (section, key) == ("SETTINGS", "ACCOUNT"):
-                    if v in self.acc_combo["values"]:
-                        self.acc_var.set(v)
+                    self.acc_var.set(v)
                 elif (section, key) == ("SETTINGS", "VIDEO_DIRECTORY"):
                     text(self.video_directory_e, v)
                 elif (section, key) == ("SETTINGS", "CLIENT_SECRETS_FILE"):
                     text(self.client_secrets_e, v)
                 elif (section, key) == ("SETTINGS", "PRIVACY"):
-                    if v in ("public", "private", "unlisted"):
-                        self.priv_var.set(v)
+                    self.priv_var.set(v)
                 elif (section, key) == ("SETTINGS", "HEADLESS"):
                     onoff(self.headless_var, v)
                 elif (section, key) == ("SETTINGS", "DELETE_AFTER_UPLOAD"):
@@ -3909,8 +4205,9 @@ class App:
                     text(self.title_suffix_e, v)
                 elif (section, key) == ("STUDIO", "CATEGORY"):
                     labels = list(YT_CATEGORIES.keys())
+                    # Unknown category id/label is kept verbatim.
                     label = v if v in labels else next(
-                        (k for k, i in YT_CATEGORIES.items() if i == v), labels[0])
+                        (k for k, i in YT_CATEGORIES.items() if i == v), v)
                     self.cat_var.set(label)
                 elif (section, key) == ("STUDIO", "PRESERVE_FACEBOOK_TITLE"):
                     onoff(self.preserve_facebook_title_var, v)
@@ -3958,9 +4255,9 @@ class App:
                 elif (section, key) == ("STUDIO", "RIGHTS_AUTO_DRAFT"):
                     onoff(self.rights_auto_draft_var, v)
                 elif (section, key) == ("STUDIO", "RIGHTS_GATE_MODE"):
-                    self.rights_gate_var.set(v if v in ("strict", "operator_confirmed") else "strict")
+                    self.rights_gate_var.set(v)
                 elif (section, key) == ("STUDIO", "RIGHTS_OPERATOR_BASIS"):
-                    self.rights_basis_var.set(v if v in RIGHTS_BASIS_LABELS else "owned")
+                    self.rights_basis_var.set(v)
                 elif (section, key) == ("STUDIO", "RIGHTS_OPERATOR_STATEMENT"):
                     text(self.rights_statement_e, v)
                 elif (section, key) == ("STUDIO", "RIGHTS_OPERATOR_EVIDENCE"):
@@ -4049,7 +4346,17 @@ class App:
     def _load_ui_settings(self):
         """يعيد كل إعدادات الواجهة من config.ini — لا إعادة إدخال بعد إعادة الفتح."""
         try:
-            self._apply_ui_values(load_ui_values())
+            values = load_ui_values()
+            self._apply_ui_values(values)
+            # خط الأساس من القيم كما تجمعها الواجهة بعد التطبيق، لا من
+            # نص القرص الخام: التطبيق يحوّل LOGO_PATH لمسار مطلق،
+            # وTRANSCRIPTION_DEVICE لحروف صغيرة، ويقصّ EXTRA_DESCRIPTION،
+            # ويحوّل CATEGORY لمعرّفه — فمقارنة الخام بالمجموع كانت
+            # تعدّها «معدّلة» وتدهس تعديلاً خارجياً عند أول حفظ.
+            try:
+                self._ui_values_baseline = dict(self._collect_ui_values())
+            except Exception:
+                self._ui_values_baseline = dict(values)
         except Exception as error:
             self._log(f"تعذر تحميل الإعدادات: {error}")
 
@@ -4202,7 +4509,7 @@ class App:
     def _read_autostart(self):
         try:
             cfg = configparser.ConfigParser(interpolation=None)
-            cfg.read(os.path.join(APP_DIRECTORY, "config.ini"), encoding="utf-8")
+            cfg.read(os.path.join(APP_DIRECTORY, "config.ini"), encoding="utf-8-sig")
             return cfg.get("WATCH", "AUTO_START", fallback="false").strip().lower() in ("1", "true", "yes")
         except (configparser.Error, OSError, UnicodeError):
             return False
@@ -4211,12 +4518,14 @@ class App:
         try:
             config_path = os.path.join(APP_DIRECTORY, "config.ini")
             cfg = configparser.ConfigParser(interpolation=None)
-            cfg.read(config_path, encoding="utf-8")
+            cfg.read(config_path, encoding="utf-8-sig")
             if not cfg.has_section("WATCH"):
                 cfg.add_section("WATCH")
-            cfg.set("WATCH", "AUTO_START", "true" if self.autostart_var.get() else "false")
+            auto_start = "true" if self.autostart_var.get() else "false"
+            cfg.set("WATCH", "AUTO_START", auto_start)
             _write_config_atomically(cfg, config_path)
             _harden_secret_file(config_path, self._log)
+            self._note_side_saved_values({("WATCH", "AUTO_START"): auto_start})
             self._log("حُفظ إعداد البدء التلقائي في config.ini")
         except (configparser.Error, OSError, UnicodeError) as error:
             self._log(f"تعذر حفظ config.ini: {error}")
@@ -7082,7 +7391,8 @@ class App:
             "shorts_cut_enabled": self.shorts_cut_var.get(),
             "min_duration": min_dur,
             "max_duration": max_dur,
-            "category": YT_CATEGORIES.get(self.cat_var.get(), "25"),
+            "category": YT_CATEGORIES.get(
+                self.cat_var.get(), str(self.cat_var.get() or "25")),
         }
 
     def _apply_runtime_paths(self, settings):
@@ -7233,7 +7543,11 @@ class App:
                         if ctx.get("channel_limit_reached"):
                             self._log("توقف الرفع عند حد القناة اليومي؛ أعد تشغيل البرنامج بعد تجدد الحد.")
                             break
-                        self.stats["cycles"] = self.stats.get("cycles", 0) + 1
+                        if ctx.pop("youtube_auth_required", False):
+                            self._log("المراقبة متوقفة بانتظار تجديد تفويض YouTube؛ لن تُعاد المحاولات تلقائياً.")
+                            break
+                        if not settings.get("dry_run"):
+                            self.stats["cycles"] = self.stats.get("cycles", 0) + 1
                         if network_unavailable:
                             consec_errors += 1
                             wait_min = min(60, settings["interval_minutes"] * (2 ** consec_errors))
@@ -7279,14 +7593,16 @@ class App:
                 except Exception:
                     logging.exception("تعذر تحرير قفل التشغيل")
             try:
-                self.stats["total_uploaded"] += up_total
-                self.stats["total_failed"] += fail_total
+                if not settings.get("dry_run"):
+                    self.stats["total_uploaded"] += up_total
+                    self.stats["total_failed"] += fail_total
             except (KeyError, TypeError, ValueError):
                 # stats.json محرَّر يدوياً بقيم نصية كان يُسقط هذا السطر
                 # فيفقد حدث "finished" وتبقى الواجهة «قيد التشغيل» للأبد.
                 logging.exception("تعذر تحديث الإحصاءات المجمعة")
             try:
-                save_stats(self.stats)
+                if not settings.get("dry_run"):
+                    save_stats(self.stats)
             except Exception:
                 logging.exception("تعذر حفظ الإحصاءات")
             try:
@@ -7333,12 +7649,20 @@ class App:
             uploaded_ids.add(source_id)
         seen_ids = load_seen_ids()
         stored_queue = load_failed_queue()
-        recovered_queue, recovered_count = recover_interrupted_uploads(stored_queue, uploaded_ids)
-        recovered_queue, rights_released_count = release_rights_holds_for_auto_mode(
-            recovered_queue, settings
-        )
-        if recovered_queue != stored_queue:
-            save_failed_queue(recovered_queue)
+        dry_run = bool(settings.get("dry_run"))
+        if dry_run:
+            # Dry-run is non-destructive: no interrupted-upload recovery
+            # rewrite, no rights-hold release, no age prune. Item
+            # statuses are preserved exactly as stored.
+            recovered_queue, recovered_count = list(stored_queue), 0
+            rights_released_count = 0
+        else:
+            recovered_queue, recovered_count = recover_interrupted_uploads(stored_queue, uploaded_ids)
+            recovered_queue, rights_released_count = release_rights_holds_for_auto_mode(
+                recovered_queue, settings
+            )
+            if recovered_queue != stored_queue:
+                save_failed_queue(recovered_queue)
         if recovered_count:
             self._log(f"استُعيدت {recovered_count} محاولة رفع غير مكتملة وعُلّقت للتحقق اليدوي؛ لن تُعاد تلقائياً منعاً للتكرار.")
         if rights_released_count:
@@ -7349,7 +7673,9 @@ class App:
         if dropped_uploaded > 0:
             self._log(f"تخطّينا {dropped_uploaded} عنصراً من قائمة الإعادة لأنه مسجّل مسبقاً كمرفوع؛ لن يُعاد رفعه.")
         failed_q, held_duplicate_q = split_duplicate_review_queue(
-            prune_failed_queue(recovered_queue, settings.get("failed_max_age_days", FAILED_QUEUE_MAX_AGE_DAYS)),
+            recovered_queue if dry_run else prune_failed_queue(
+                recovered_queue,
+                settings.get("failed_max_age_days", FAILED_QUEUE_MAX_AGE_DAYS)),
             settings.get("review_before_upload", False)
         )
         queued_ids = {it["id"] for it in failed_q + held_duplicate_q}
@@ -7538,12 +7864,32 @@ class App:
         # علامات "_shorts" ليست روابط Facebook؛ تمريرها إلى قائمة العمل كان
         # سيجعل العامل يحاول تنزيلها كفيديو جديد. تُبقى للمطابقة اليدوية فقط.
         process_list = [dict(it, retry=True) for it in failed_q if not is_shorts_marker(it)] + fresh
-        failed_q = held_duplicate_q
+        # Shorts intent markers are not processable, but they must stay
+        # threaded through failed_q for the whole cycle; dropping them
+        # here meant the first/final queue save erased them from disk.
+        failed_q = held_duplicate_q + [
+            dict(it) for it in failed_q if is_shorts_marker(it)]
         if settings.get("shorts_first", True):
             ordered = sort_shorts_first(process_list)
             if ordered != process_list:
                 self._log("ترتيب القصيرة أولاً: العناصر ذات المدة المعروفة الأقصر تُعالج قبل الطويلة والمجهولة.")
             process_list = ordered
+        # C1: failed_q is the authoritative on-disk queue for the whole
+        # cycle. Every item to be processed is merged into it NOW and
+        # saved, so any mid-cycle save (failure, hold, upload intent,
+        # confirmation, shorts marker) includes the unprocessed
+        # remainder. An item leaves failed_q only on a terminal outcome
+        # (confirmed upload, seen-skip); holds/failures update it in
+        # place. Previously process_list lived only in memory and the
+        # first mid-cycle save erased the remainder from disk.
+        for _pending in process_list:
+            _entry = {k: v for k, v in _pending.items() if k != "retry"}
+            if not str(_entry.get("last_error") or "").strip():
+                _entry["last_error"] = "مؤجل"
+            _entry["failed_at"] = _entry.get("failed_at") or time.time()
+            failed_q = upsert_queue_item(failed_q, _entry)
+        if process_list:
+            save_failed_queue(failed_q)
         if settings.get("dry_run"):
             dry_limit = dry_run_limit_from_settings(settings)
             if dry_limit and len(process_list) > dry_limit:
@@ -7583,6 +7929,17 @@ class App:
                 if any(video.get("_stale_index") for video in channel_videos):
                     channel_index_warning = "تعذر تحديث سجل القناة؛ استُخدمت نسخة قديمة وقد تفوتها فيديوهات أحدث."
             except Exception as error:
+                if _is_definitive_youtube_auth_failure(error):
+                    # Trip the same breaker as an upload auth failure:
+                    # watch mode stops for re-auth instead of looping
+                    # on the unverified-index pause with no diagnosis.
+                    ctx["youtube_auth_required"] = True
+                    self._log("فشل تفويض YouTube (401/403) أثناء فحص سجل القناة — أُوقفت الدورة؛ أُعيدت العناصر دون احتساب محاولات. جدّد تسجيل الدخول ثم أعد التشغيل.")
+                    self._requeue_unprocessed(failed_q, process_list)
+                    save_failed_queue(failed_q)
+                    self._safe_quit_driver(driver)
+                    record_bridge_cycle_report(ctx, settings, {"up_count": up_count, "fail_count": fail_count + 1, "pending": len(failed_q), "dry_count": dry_count}, cycle_started)
+                    return up_count, fail_count + 1
                 logging.warning("تعذر فحص سجل فيديوهات القناة: %s", error)
                 channel_index_warning = "تعذر التحقق من سجل القناة عبر YouTube Data API."
                 self._log("تعذر فحص سجل القناة.")
@@ -7601,6 +7958,9 @@ class App:
 
         _set_cycle_progress(phase="processing", index=0, total=total)
         for index, item in enumerate(process_list, start=1):
+            video_data = None
+            branded_path = None
+            upload_receipt_recorded = False
             try:
                 _set_cycle_progress(phase="processing", index=index, total=total)
                 if self._stop.is_set():
@@ -7640,10 +8000,23 @@ class App:
                     break
                 except PipelineFailure as failure:
                     self._log(str(failure))
+                    # Download-stage failures are Facebook-side: a yt-dlp
+                    # "HTTP Error 401: Unauthorized" must count as a
+                    # download attempt below, never as dead YouTube
+                    # credentials. Only an explicit YouTube auth code
+                    # trips that breaker here.
                     if failure.code == "facebook_auth_required":
                         ctx["facebook_auth_required"] = True
                         self._requeue_unprocessed(failed_q, process_list[index - 1:])
                         save_failed_queue(failed_q)
+                        break
+                    if _is_auth_failure(failure):
+                        ctx["youtube_auth_required"] = True
+                        fail_count += 1
+                        self._requeue_unprocessed(
+                            failed_q, process_list[index - 1:])
+                        save_failed_queue(failed_q)
+                        self._log("فشل تفويض — أُوقفت الدورة؛ أُعيدت العناصر دون احتساب محاولات.")
                         break
                     fail_count += 1
                     self._handle_failure(
@@ -7671,7 +8044,8 @@ class App:
                         failure_details=failure,
                     )
                     continue
-                self.stats["total_downloaded"] = self.stats.get("total_downloaded", 0) + 1
+                if not dry_run:
+                    self.stats["total_downloaded"] = self.stats.get("total_downloaded", 0) + 1
                 if _known_duration(video_data) is not None:
                     item["duration"] = _known_duration(video_data)
 
@@ -7737,8 +8111,10 @@ class App:
                     if media_hash and is_known_media_hash(media_hash):
                         self._log("هذا ملف مطابق تماماً لفيديو سبق رفعه؛ أُلغي الرفع.")
                         self._cleanup_file(video_data)
-                        if not settings.get("dry_run"):
+                        if not dry_run:
                             save_seen_id(item["id"]); seen_ids.add(item["id"])
+                            failed_q = remove_queue_item(failed_q, item["id"])
+                            save_failed_queue(failed_q)
                         append_history({"source_id": item["id"], "url": item["url"],
                                         "page": item.get("page", ""), "title": video_data.get("title", ""),
                                         "status": "skipped", "error": "تطابق SHA-256 مع فيديو مرفوع سابقاً"})
@@ -7764,8 +8140,10 @@ class App:
                 if not ok_dur:
                     self._log(f"تخطي ({why}): {video_data['title'][:40]}")
                     self._cleanup_file(video_data)
-                    if not settings.get("dry_run"):
+                    if not dry_run:
                         save_seen_id(item["id"]); seen_ids.add(item["id"])
+                        failed_q = remove_queue_item(failed_q, item["id"])
+                        save_failed_queue(failed_q)
                     append_history({"source_id": item["id"], "url": item["url"],
                                     "page": item.get("page", ""), "status": "skipped",
                                     "error": f"فلتر المدة: {why}"})
@@ -7795,12 +8173,9 @@ class App:
                         else:
                             self._log(f"احتمال تكرار العنوان ({video_data['title'][:40]}). حُفظ للمراجعة اليدوية؛ لم يُرفع ولم يُسجّل كمكتمل.")
                             self._cleanup_file(video_data)
-                            failed_q.append({
-                                "id": item["id"], "url": item["url"],
-                                "page": item.get("page", ""),
-                                "attempts": item.get("attempts", 0),
-                                "last_error": "duplicate_review_required",
-                            })
+                            self._policy_hold(
+                                failed_q, item,
+                                "duplicate_review_required", settings)
                             append_history({"source_id": item["id"], "url": item["url"],
                                             "page": item.get("page", ""), "title": video_data["title"],
                                             "status": "duplicate_review_required",
@@ -7848,17 +8223,20 @@ class App:
                             if operator_errors:
                                 self._log("إقرار المشغل غير مكتمل: " + "؛ ".join(operator_errors) + "؛ سيُوقف الرفع حتى تصحيحه.")
                             else:
-                                try:
-                                    save_rights_record(item["id"], operator_record, rights_manifest_path)
-                                except Exception as error:
-                                    logging.warning("تعذر حفظ سجل الحقوق الآلي: %s", error)
-                                else:
+                                if dry_run:
                                     rights_record = operator_record
-                                    self._log("يُرفع آلياً بناءً على إقرار المشغل المحفوظ في config.ini (RIGHTS_GATE_MODE=operator_confirmed).")
+                                else:
+                                    try:
+                                        save_rights_record(item["id"], operator_record, rights_manifest_path)
+                                    except Exception as error:
+                                        logging.warning("تعذر حفظ سجل الحقوق الآلي: %s", error)
+                                    else:
+                                        rights_record = operator_record
+                                        self._log("يُرفع آلياً بناءً على إقرار المشغل المحفوظ في config.ini (RIGHTS_GATE_MODE=operator_confirmed).")
                 elif rights_record is None and not rights_manifest_warning and not duplicate_matches \
                         and settings.get("rights_auto_draft", True):
                     auto_record = build_auto_rights_record(item.get("url", ""), transformations)
-                    if auto_record is not None:
+                    if auto_record is not None and not dry_run:
                         try:
                             save_rights_record(item["id"], auto_record, rights_manifest_path)
                         except Exception as error:
@@ -7876,12 +8254,8 @@ class App:
                         if gate_mode == "operator_confirmed":
                             self._log("الإقرار غير مكتمل: عبّئ «إقرار المشغل» في قسم حقوق النشر (لا يقل عن 25 حرفاً)، ثم احفظ الإعدادات وأعد التشغيل.")
                         self._cleanup_file(video_data)
-                        failed_q.append({
-                            "id": item["id"], "url": item["url"],
-                            "page": item.get("page", ""),
-                            "attempts": item.get("attempts", 0),
-                            "last_error": "rights_review_required",
-                        })
+                        self._policy_hold(
+                            failed_q, item, "rights_review_required", settings)
                         append_history({"source_id": item["id"], "url": item["url"],
                                         "page": item.get("page", ""), "title": video_data.get("title", ""),
                                         "status": "rights_review_required", "error": reason})
@@ -7916,7 +8290,11 @@ class App:
                 # صياغته؛ الذكاء الاصطناعي يحسّن الوصف والوسوم فقط بطلب صريح من المشغل.
                 ai_meta = None
                 if settings.get("ai_enabled"):
-                    ai_meta = self._ai_metadata(item, video_data, settings)
+                    try:
+                        ai_meta = self._ai_metadata(item, video_data, settings)
+                    except Exception:
+                        logging.exception("تعذر توليد بيانات AI؛ تستمر الدورة بنص المصدر")
+                        ai_meta = None
                     if ai_meta:
                         if ai_meta.get("description"):
                             video_data["desc"] = ai_meta["description"]
@@ -8049,12 +8427,9 @@ class App:
                     if not review_passed and not dry_run_review:
                         fail_count += 1
                         self._cleanup_file(video_data, branded_path)
-                        failed_q.append({
-                            "id": item["id"], "url": item["url"],
-                            "page": item.get("page", ""),
-                            "attempts": item.get("attempts", 0),
-                            "last_error": "content_safety_review_required",
-                        })
+                        self._policy_hold(
+                            failed_q, item,
+                            "content_safety_review_required", settings)
                         append_history({
                             "source_id": item["id"], "url": item["url"],
                             "page": item.get("page", ""), "title": video_data.get("title", ""),
@@ -8145,19 +8520,16 @@ class App:
                         if rights_errors:
                             cleanup_review_thumbnail()
                             self._cleanup_file(video_data, branded_path)
-                            failed_q.append({
-                                "id": item["id"], "url": item["url"],
-                                "page": item.get("page", ""),
-                                "attempts": item.get("attempts", 0),
-                                "last_error": "rights_review_required",
-                            })
+                            self._policy_hold(
+                                failed_q, item, "rights_review_required", settings)
                             append_history({"source_id": item["id"], "url": item["url"],
                                             "page": item.get("page", ""), "title": video_data.get("title", ""),
                                             "status": "rights_review_required", "error": " | ".join(rights_errors)})
                             self._log("لم يُرفع الفيديو: بيانات الحقوق أو الإضافة الأصلية غير مكتملة.")
                             continue
                         try:
-                            save_rights_record(item["id"], approved_rights, rights_manifest_path)
+                            if not dry_run:
+                                save_rights_record(item["id"], approved_rights, rights_manifest_path)
                         except Exception as error:
                             logging.exception("تعذر حفظ سجل الحقوق قبل الرفع")
                             cleanup_review_thumbnail()
@@ -8188,12 +8560,8 @@ class App:
                                 cleanup_review_thumbnail()
                                 self._cleanup_file(video_data, branded_path)
                                 fail_count += 1
-                                failed_q.append({
-                                    "id": item["id"], "url": item["url"],
-                                    "page": item.get("page", ""),
-                                    "attempts": item.get("attempts", 0),
-                                    "last_error": "content_safety_review_required",
-                                })
+                                self._policy_hold(
+                                    failed_q, item, "content_safety_review_required", settings)
                                 append_history({
                                     "source_id": item["id"], "url": item["url"],
                                     "page": item.get("page", ""), "title": video_data.get("title", ""),
@@ -8207,8 +8575,11 @@ class App:
                     elif action == "skip":
                         cleanup_review_thumbnail()
                         self._cleanup_file(video_data, branded_path)
-                        save_seen_id(item["id"])
-                        seen_ids.add(item["id"])
+                        if not dry_run:
+                            save_seen_id(item["id"])
+                            seen_ids.add(item["id"])
+                            failed_q = remove_queue_item(failed_q, item["id"])
+                            save_failed_queue(failed_q)
                         append_history({"source_id": item["id"], "url": item["url"],
                                         "page": item.get("page", ""), "title": video_data.get("title", ""),
                                         "status": "skipped_manual", "error": "تخطّاه المستخدم في المراجعة"})
@@ -8224,7 +8595,9 @@ class App:
 
                 publish_at = None
                 if settings["schedule_enabled"]:
-                    publish_at = next_publish_time(settings["min_delay"], settings["max_delay"])
+                    # Peek only: dry-runs/failures must not consume slots.
+                    # The slot is committed after a confirmed upload.
+                    publish_at = peek_publish_time(settings["min_delay"], settings["max_delay"])
                     self._log(f"مجدول للنشر: {publish_at.astimezone(timezone.utc).strftime('%Y-%m-%d %H:%M')} UTC")
 
                 self._log(f"رفع [{ctx['account']}]: {video_data['title'][:40]}...")
@@ -8238,7 +8611,7 @@ class App:
                     def persist_upload_intent():
                         nonlocal failed_q
                         entry = {
-                            **item,
+                            **{k: v for k, v in item.items() if k != "retry"},
                             "upload_title": video_data.get("title", ""),
                             "upload_account": ctx.get("account", ""),
                             "upload_privacy": "private" if publish_at else item_privacy,
@@ -8294,7 +8667,7 @@ class App:
                         self._cleanup_file(video_data, branded_path)
                         raise
                 known_results = {
-                    "CHANNEL_LIMIT_ERROR", "QUOTA_ERROR", "DRY_RUN",
+                    "CHANNEL_LIMIT_ERROR", "QUOTA_ERROR", "DRY_RUN", AUTH_ERROR,
                     "INVALID_TITLE", "INVALID_DESCRIPTION", "INVALID_TAGS",
                     "CONTENT_SAFETY_BLOCKED", "PUBLICATION_APPROVAL_REQUIRED",
                     UPLOAD_NOT_STARTED, UPLOAD_RESULT_UNKNOWN, UPLOAD_REJECTED,
@@ -8320,6 +8693,26 @@ class App:
                         self._log("أعاد upload_video نتيجة غير معروفة؛ لم تُعتبر نجاحاً ولم يُسجّل الفيديو كمرفوع.")
                         result = UPLOAD_RESULT_UNKNOWN
                 self._uiq.put(("quota", {"used": ctx["quota"].used, "limit": ctx["quota"].daily_limit}))
+                if result == AUTH_ERROR:
+                    # Auth circuit breaker: abort the cycle, requeue the
+                    # current + remaining items with no policy hold and
+                    # no attempt counted. Their entries are already in
+                    # failed_q; only revert this item's in-progress mark.
+                    ctx["youtube_auth_required"] = True
+                    fail_count += 1
+                    remove_thumbnail_preview(thumbnail_base_path, thumbnail_path)
+                    self._cleanup_file(video_data, branded_path)
+                    _prior = item.get("last_error")
+                    _entry = {k: v for k, v in item.items() if k != "retry"}
+                    _entry["last_error"] = (
+                        _prior if _prior and _prior not in (
+                            "upload_in_progress", UPLOAD_RESULT_UNKNOWN)
+                        else "مؤجل")
+                    failed_q = upsert_queue_item(failed_q, _entry)
+                    self._requeue_unprocessed(failed_q, process_list[index:])
+                    save_failed_queue(failed_q)
+                    self._log("فشل تفويض YouTube (401/403) — أُوقفت الدورة؛ أُعيدت العناصر دون احتساب محاولات. جدّد تسجيل الدخول ثم أعد التشغيل.\n")
+                    break
                 if result == "CHANNEL_LIMIT_ERROR":
                     ctx["channel_limit_reached"] = True
                     failed_q = remove_queue_item(failed_q, item["id"])
@@ -8349,8 +8742,11 @@ class App:
 
                 if result == "DRY_RUN":
                     dry_count += 1
-                    if item.get("retry"):
-                        self._requeue_unprocessed(failed_q, [item])
+                    # Fresh items are requeued too (status preserved, no
+                    # attempt increment); retry items already sit in
+                    # failed_q with their original status.
+                    self._requeue_unprocessed(failed_q, [item])
+                    save_failed_queue(failed_q)
                     remove_thumbnail_preview(thumbnail_base_path, thumbnail_path)
                     self._cleanup_file(video_data, branded_path)
                     append_history({"source_id": item["id"], "url": item["url"],
@@ -8383,12 +8779,8 @@ class App:
                     fail_count += 1
                     remove_thumbnail_preview(thumbnail_base_path, thumbnail_path)
                     self._cleanup_file(video_data, branded_path)
-                    failed_q.append({
-                        "id": item["id"], "url": item["url"],
-                        "page": item.get("page", ""),
-                        "attempts": item.get("attempts", 0),
-                        "last_error": "content_safety_review_required",
-                    })
+                    self._policy_hold(
+                        failed_q, item, "content_safety_review_required", settings)
                     append_history({
                         "source_id": item["id"], "url": item["url"],
                         "page": item.get("page", ""), "title": video_data.get("title", ""),
@@ -8400,12 +8792,8 @@ class App:
                     fail_count += 1
                     remove_thumbnail_preview(thumbnail_base_path, thumbnail_path)
                     self._cleanup_file(video_data, branded_path)
-                    failed_q.append({
-                        "id": item["id"], "url": item["url"],
-                        "page": item.get("page", ""),
-                        "attempts": item.get("attempts", 0),
-                        "last_error": "publication_approval_required",
-                    })
+                    self._policy_hold(
+                        failed_q, item, "publication_approval_required", settings)
                     append_history({
                         "source_id": item["id"], "url": item["url"],
                         "page": item.get("page", ""), "title": video_data.get("title", ""),
@@ -8491,6 +8879,12 @@ class App:
                         save_uploaded_id(item["id"])
                         uploaded_ids.add(item["id"])
                     failed_q = remove_queue_item(failed_q, item["id"])
+                    save_failed_queue(failed_q)
+                    if publish_at is not None:
+                        try:
+                            commit_publish_time(publish_at)
+                        except Exception:
+                            logging.exception("تعذر حفظ خانة الجدولة بعد رفع مؤكد")
                     up_count += 1
                     bump_daily_uploads(self.stats)
                     remember_content(
@@ -8515,10 +8909,36 @@ class App:
                     remove_thumbnail_preview(thumbnail_base_path, thumbnail_path)
                     if settings.get("shorts_cut_enabled") and not settings.get("dry_run") and not self._stop.is_set():
                         self._make_shorts_from(
-                            ctx, settings, item, video_data, uploaded_ids, publish_at=publish_at
+                            ctx, settings, item, video_data, uploaded_ids,
+                            publish_at=publish_at, failed_q=failed_q
                         )
                     if settings["delete_after_upload"]:
                         self._cleanup_file(video_data, branded_path)
+                    if (ctx.get("youtube_auth_required")
+                            or ctx.get("channel_limit_reached")
+                            or ctx.get("quota_exhausted")):
+                        # Shorts tripped a breaker after this item's main
+                        # upload succeeded: the next item must not be
+                        # downloaded or attempted. Remaining items stay
+                        # queued with no attempt counted; _worker stops
+                        # watch mode on the auth/channel flags.
+                        if (ctx.get("quota_exhausted")
+                                and not ctx.get("youtube_auth_required")
+                                and not ctx.get("channel_limit_reached")
+                                and watch_mode):
+                            if self._wait_for_quota_reset(ctx["quota"]):
+                                ctx["quota_exhausted"] = False
+                            else:
+                                self._requeue_unprocessed(
+                                    failed_q, process_list[index:])
+                                save_failed_queue(failed_q)
+                                break
+                        else:
+                            self._requeue_unprocessed(
+                                failed_q, process_list[index:])
+                            save_failed_queue(failed_q)
+                            self._log("أُوقفت الدورة بعد فشل Shorts (تفويض/حصة/حد قناة)؛ أُعيدت العناصر المتبقية دون احتساب محاولات.")
+                            break
                 else:
                     fail_count += 1
                     remove_thumbnail_preview(thumbnail_base_path, thumbnail_path)
@@ -8530,11 +8950,76 @@ class App:
                     self._stop.wait(settings["between_videos"])
 
             except Exception as error:
-                logging.exception("خطأ غير متوقع أثناء معالجة عنصر؛ أُعيد الباقي للقائمة")
-                self._log(f"خطأ غير متوقع: {redact_sensitive_text(str(error))[:200]} — حُفظت العناصر المتبقية في القائمة.")
+                logging.exception("خطأ غير متوقع أثناء معالجة عنصر")
+                safe_error = redact_sensitive_text(str(error))[:200]
+                if isinstance(error, StopRequested) or self._stop.is_set() \
+                        and not upload_receipt_recorded:
+                    self._log(f"أُوقف العمل: {safe_error} — حُفظت العناصر المتبقية.")
+                    self._requeue_unprocessed(failed_q, process_list[index - 1:])
+                    save_failed_queue(failed_q)
+                    break
+                if upload_receipt_recorded or item["id"] in uploaded_ids:
+                    # Upload already confirmed: never requeue/count it.
+                    failed_q = remove_queue_item(failed_q, item["id"])
+                    save_failed_queue(failed_q)
+                    self._log(f"خطأ بعد تأكيد الرفع: {safe_error} — الفيديو مرفوع ولن يُعاد.")
+                    continue
+                if _is_auth_failure(error):
+                    ctx["youtube_auth_required"] = True
+                    fail_count += 1
+                    _prior = item.get("last_error")
+                    _entry = {k: v for k, v in item.items() if k != "retry"}
+                    _entry["last_error"] = (
+                        _prior if _prior and _prior not in (
+                            "upload_in_progress", UPLOAD_RESULT_UNKNOWN)
+                        else "مؤجل")
+                    failed_q = upsert_queue_item(failed_q, _entry)
+                    self._requeue_unprocessed(failed_q, process_list[index:])
+                    save_failed_queue(failed_q)
+                    self._log(f"فشل تفويض YouTube: {safe_error} — أُوقفت الدورة؛ أُعيدت العناصر دون احتساب محاولات.")
+                    break
+                _queued = next(
+                    (e for e in failed_q if e.get("id") == item["id"]), None)
+                if _queued is not None and _queued.get("last_error") in (
+                        "upload_in_progress", UPLOAD_RESULT_UNKNOWN):
+                    # Upload may have reached YouTube: mark unknown for
+                    # manual reconciliation, do not count/retry blindly.
+                    fail_count += 1
+                    try:
+                        failed_q = mark_upload_result_unknown(
+                            failed_q, item["id"],
+                            f"خطأ غير متوقع بعد بدء الرفع: {safe_error}")
+                    except Exception:
+                        logging.exception("تعذر تعليم نتيجة الرفع كغير مؤكدة")
+                    save_failed_queue(failed_q)
+                    self._log(f"خطأ بعد بدء الرفع: {safe_error} — عُلّم العنصر للمطابقة اليدوية وتستمر الدورة.")
+                    continue
+                # Poison-pill guard: a generic per-item exception counts
+                # an attempt (quarantined as abandoned at max_attempts)
+                # and the cycle CONTINUES with the next item instead of
+                # dying on the same item every cycle.
                 fail_count += 1
-                self._requeue_unprocessed(failed_q, process_list[index - 1:])
-                break
+                self._log(f"خطأ غير متوقع: {safe_error} — حُسبت محاولة وتستمر الدورة بالعنصر التالي.")
+                try:
+                    if isinstance(video_data, dict):
+                        self._cleanup_file(video_data, branded_path)
+                except Exception:
+                    pass
+                try:
+                    self._handle_failure(
+                        failed_q, seen_ids, item,
+                        f"unexpected_error: {type(error).__name__}: {safe_error}"[:300],
+                        settings)
+                except Exception:
+                    logging.exception("تعذر حفظ فشل العنصر؛ أُوقفت الدورة")
+                    self._requeue_unprocessed(
+                        failed_q, process_list[index:])
+                    try:
+                        save_failed_queue(failed_q)
+                    except Exception:
+                        logging.exception("تعذر حفظ قائمة الانتظار")
+                    break
+                continue
         save_failed_queue(failed_q)
         _alert_threshold = settings.get("queue_alert_threshold", 200)
         if _alert_threshold and len(failed_q) > _alert_threshold:
@@ -8607,7 +9092,7 @@ class App:
                 pass
             return ""
 
-    def _make_shorts_from(self, ctx, settings, item, video_data, uploaded_ids, publish_at=None):
+    def _make_shorts_from(self, ctx, settings, item, video_data, uploaded_ids, publish_at=None, failed_q=None):
         if self._stop.is_set():
             return
         if settings.get("dry_run"):
@@ -8895,16 +9380,25 @@ class App:
                 upload_receipt_recorded = True
 
             def persist_shorts_intent():
-                """نية رفع قبل أول جزء: انقطاع بين آخر جزء والإيصال يترك فيديو بلا أثر."""
-                queue = load_failed_queue()
-                updated = begin_upload_attempt(queue, {
-                    **item,
+                """نية رفع قبل أول جزء: انقطاع بين آخر جزء والإيصال يترك فيديو بلا أثر.
+
+                Threaded through the cycle's live failed_q when given, so
+                the marker and the unprocessed remainder are saved
+                together and the cycle's final save cannot erase it.
+                """
+                marker = {
+                    **{k: v for k, v in item.items() if k != "retry"},
                     "id": shorts_source_id,
                     "shorts_of": item.get("id", ""),
                     "upload_title": clip_data.get("title", ""),
                     "upload_account": ctx.get("account", ""),
-                })
-                save_failed_queue(updated)
+                }
+                if failed_q is not None:
+                    failed_q[:] = begin_upload_attempt(failed_q, marker)
+                    save_failed_queue(failed_q)
+                else:
+                    queue = load_failed_queue()
+                    save_failed_queue(begin_upload_attempt(queue, marker))
 
             result = upload_video(
                 ctx["yt"], clip_data, selected_privacy, None,
@@ -8924,12 +9418,31 @@ class App:
                 "limit": ctx["quota"].daily_limit,
             }))
             if result == UPLOAD_NOT_STARTED:
-                _clear_shorts_marker(shorts_source_id)
+                _clear_shorts_marker(shorts_source_id, failed_q)
+            if result == AUTH_ERROR:
+                # Definitive: YouTube refused credentials, nothing was
+                # published; the intent marker must not linger.
+                _clear_shorts_marker(shorts_source_id, failed_q)
+                ctx["youtube_auth_required"] = True
+                reason = "فشل تفويض YouTube أثناء رفع Shorts؛ جدّد تسجيل الدخول."
+                self._log(reason)
+                record("auth_error", reason, title=clip_data["title"])
+                return
             if result == "QUOTA_ERROR":
                 ctx["quota"].mark_exhausted()
+                # Flag for the item loop: without it the next item was
+                # downloaded and attempted against an exhausted quota.
+                ctx["quota_exhausted"] = True
                 reason = "نفدت حصة YouTube أثناء رفع Shorts؛ انتظر التجديد اليومي ولا تكرر الرفع الآن."
                 self._log(reason)
                 record("quota_exhausted", reason, title=clip_data["title"])
+                return
+            if result == "CHANNEL_LIMIT_ERROR":
+                _clear_shorts_marker(shorts_source_id, failed_q)
+                ctx["channel_limit_reached"] = True
+                reason = "وصلت القناة إلى حد الرفع اليومي أثناء رفع Shorts؛ أعد التشغيل بعد تجدد الحد."
+                self._log(reason)
+                record("channel_limit", reason, title=clip_data["title"])
                 return
             confirmed_id = extract_youtube_video_id(str(result or ""))
             if confirmed_id:
@@ -8961,7 +9474,7 @@ class App:
                     account=ctx.get("account", ""),
                     youtube_id=confirmed_id,
                 )
-                _clear_shorts_marker(shorts_source_id)
+                _clear_shorts_marker(shorts_source_id, failed_q)
                 if history_saved is False:
                     self._log("تأكد رفع Shorts وحُفظ إيصال YouTube، لكن تعذر تحديث سجل history.jsonl. لا تُعد الرفع؛ طابق الإيصال يدوياً.")
                 send_telegram(
@@ -8978,15 +9491,15 @@ class App:
                         self._log(f"تعذر رفع صورة Shorts المصغّرة: {safe_error}؛ اكتمل رفع الفيديو.")
                 return
             status_messages = {
-                "UPLOAD_RESULT_UNKNOWN": (
+                UPLOAD_RESULT_UNKNOWN: (
                     "نتيجة رفع Shorts غير مؤكدة؛ ابحث يدوياً في YouTube وطابق upload_receipts.json قبل أي إعادة محاولة.",
                     "upload_result_unknown",
                 ),
-                "UPLOAD_NOT_STARTED": (
+                UPLOAD_NOT_STARTED: (
                     "لم يبدأ رفع Shorts. أصلح السبب المسجل ثم شغّل مراجعة جديدة.",
                     "upload_not_started",
                 ),
-                "UPLOAD_REJECTED": (
+                UPLOAD_REJECTED: (
                     "رفض YouTube رفع Shorts. راجع رسالة API والخصوصية والقيود قبل إعادة المحاولة.",
                     "upload_rejected",
                 ),
@@ -9007,6 +9520,13 @@ class App:
                     "invalid_description",
                 ),
             }
+            if result in (
+                    UPLOAD_REJECTED, "CONTENT_SAFETY_BLOCKED",
+                    "PUBLICATION_APPROVAL_REQUIRED", "INVALID_TITLE",
+                    "INVALID_DESCRIPTION", "INVALID_TAGS"):
+                # Definitive refusal: clear the intent marker. Unknown /
+                # quota results keep it for manual reconciliation.
+                _clear_shorts_marker(shorts_source_id, failed_q)
             message, status = status_messages.get(
                 str(result),
                 (f"تعذر رفع Shorts (النتيجة: {redact_sensitive_text(str(result))}). راجع السجل قبل أي إعادة محاولة.", "upload_failed"),
@@ -9018,6 +9538,8 @@ class App:
             self._log(message)
             record("shorts_pipeline_failed", message, error_code=error.code)
         except Exception as error:
+            if _is_definitive_youtube_auth_failure(error):
+                ctx["youtube_auth_required"] = True
             message = f"فشلت معالجة Shorts: {redact_sensitive_text(str(error))}. راجع الخطأ المحلي وأصلح سببه؛ لا تُعد رفع نتيجة غير مؤكدة."
             logging.exception("Unexpected Shorts processing failure")
             self._log(message)
@@ -9093,7 +9615,10 @@ class App:
             while len(cache) > 1500:
                 cache.pop(next(iter(cache)))
             state["ai_cache"] = cache
-            save_state(state)
+            try:
+                save_state(state)
+            except Exception:
+                logging.exception("تعذر حفظ ذاكرة بيانات AI؛ تستمر الدورة")
             if meta.get("title"):
                 self._log(f"AI اقترح عنواناً: {meta['title'][:60]}")
             else:
@@ -9120,10 +9645,31 @@ class App:
             f"▫المراقبة تعمل (دورة #{self.stats.get('cycles', 0)})",
             self._log)
 
+    def _policy_hold(self, failed_q, item, status, settings=None):
+        """Create a policy hold with FULL item fields, saved immediately.
+
+        The old minimal {id,url,page,attempts,last_error} entries erased
+        title hints/duration/rights fields, and were only persisted at
+        some later save — a crash in between lost the hold entirely.
+        In dry-run no hold is created: the item keeps its prior status.
+        """
+        if settings is not None and settings.get("dry_run"):
+            return False
+        entry = {key: value for key, value in item.items() if key != "retry"}
+        entry["last_error"] = status
+        entry["failed_at"] = entry.get("failed_at") or time.time()
+        failed_q[:] = upsert_queue_item(failed_q, entry)
+        save_failed_queue(failed_q)
+        return True
+
     def _handle_failure(self, failed_q, seen_ids, item, reason, settings, count_attempt=True, failure_details=None):
         if settings.get("dry_run"):
-            # Dry-run must not abandon/delete pending work.
-            entry = {**item, "last_error": reason,
+            # Dry-run is non-destructive: no attempt increment, no
+            # abandonment, and the item's existing status is preserved
+            # (a rights/duplicate hold must not be overwritten by a
+            # simulated failure reason).
+            entry = {**item,
+                     "last_error": item.get("last_error") or reason,
                      "failed_at": item.get("failed_at") or time.time()}
             entry.pop("retry", None)
             failed_q[:] = upsert_queue_item(failed_q, entry)
@@ -9389,6 +9935,41 @@ UI_KEYS = [
     ("BRIDGE", "AUTOSTART", "false"),
 ]
 
+def _ui_values_equal(left, right, key=None):
+    """Canonical UI-value equality for dirty tracking.
+
+    Boolean spellings (on/true/yes/1) and surrounding whitespace do not
+    count as a user change, so a save does not rewrite (and potentially
+    clobber an external edit to) a key the user never touched. Key-aware
+    canonicalization covers the transforms _apply_ui_values performs
+    (LOGO_PATH absolutized, TRANSCRIPTION_DEVICE lowercased,
+    EXTRA_DESCRIPTION stripped, CATEGORY label↔id) so even a raw-disk
+    baseline does not look dirty on the first save.
+    """
+    def canon(value):
+        text = str(value if value is not None else "").strip()
+        if key == ("STUDIO", "LOGO_PATH"):
+            return os.path.normcase(_app_path(text)) if text else ""
+        if key == ("STUDIO", "EXTRA_DESCRIPTION"):
+            return "\n".join(
+                line.rstrip() for line in text.replace("\r\n", "\n").split("\n")
+            ).strip()
+        if key == ("STUDIO", "CATEGORY"):
+            return YT_CATEGORIES.get(text, text)
+        lowered = text.lower()
+        if lowered in ("1", "true", "yes", "on"):
+            return "true"
+        if lowered in ("0", "false", "no", "off"):
+            return "false"
+        if key in (("AI", "TRANSCRIPTION_DEVICE"), ("SETTINGS", "PRIVACY"),
+                   ("STUDIO", "RIGHTS_GATE_MODE"),
+                   ("STUDIO", "RIGHTS_OPERATOR_BASIS"),
+                   ("AI", "TRANSCRIPTION_MODEL")):
+            return lowered
+        return text
+    return canon(left) == canon(right)
+
+
 def load_ui_values(config_path=None):
     """يقرأ إعدادات الواجهة من الملف المحلي أو يستعيد آخر نسخة احتياطية صالحة."""
     if config_path is None:
@@ -9418,6 +9999,14 @@ def _save_ui_values_locked(values, config_path=None):
     if config_path is None:
         config_path = os.path.join(APP_DIRECTORY, "config.ini")
     cfg, _ = read_config(config_path)
+    # لقطة ما قبل الحفظ: قيمة تعدادية مجهولة موجودة أصلاً على القرص
+    # وبقيت كما هي لا تمنع الحفظ (انظر settings_validation)؛ أي قيمة
+    # مجهولة يكتبها هذا الحفظ فعلاً تختلف عن اللقطة فتُرفض.
+    # configparser يصغّر أسماء الخيارات؛ اللقطة بمفاتيح كبيرة كالتحقق.
+    preexisting = {
+        (section.upper(), option.upper()): cfg.get(section, option)
+        for section in cfg.sections() for option in cfg.options(section)
+    }
     for (section, key), value in values.items():
         if not cfg.has_section(section):
             cfg.add_section(section)
@@ -9429,7 +10018,7 @@ def _save_ui_values_locked(values, config_path=None):
             cfg.set(section, key, str(default))
     if cfg.has_option("SETTINGS", "DAILY_QUOTA"):
         cfg.remove_option("SETTINGS", "DAILY_QUOTA")
-    errors = validate_configuration(cfg)
+    errors = validate_configuration(cfg, grandfathered_values=preexisting)
     if errors:
         raise ValueError("إعدادات غير صالحة:\n• " + "\n• ".join(errors))
     try:
@@ -10294,12 +10883,17 @@ def run_history_report(print_fn=print, history_path=None):
         if not isinstance(record, dict):
             malformed += 1
             continue
-        status = str(record.get("status") or "").strip() or "(بلا حالة)"
+        raw_status = record.get("status")
+        status = (raw_status.strip() if isinstance(raw_status, str)
+                  else "") or "(بلا حالة)"
+        status = _clean_print(status, 80)
         status_counts[status] = status_counts.get(status, 0) + 1
-        youtube_id = str(record.get("youtube_id") or "").strip()
-        if youtube_id:
+        raw_id = record.get("youtube_id")
+        youtube_id = raw_id.strip() if isinstance(raw_id, str) else ""
+        if youtube_id and re.fullmatch(r"[A-Za-z0-9_-]{3,20}", youtube_id):
             id_counts[youtube_id] = id_counts.get(youtube_id, 0) + 1
-        raw_ts = str(record.get("ts") or "").strip()
+        raw_ts = record.get("ts")
+        raw_ts = raw_ts.strip() if isinstance(raw_ts, str) else ""
         if raw_ts:
             try:
                 parsed = datetime.fromisoformat(
@@ -10318,18 +10912,18 @@ def run_history_report(print_fn=print, history_path=None):
     duplicates = {vid: count for vid, count in id_counts.items()
                   if count > 1}
     extra = sum(count - 1 for count in duplicates.values())
-    print_fn(f"تقرير السجل ({path}) — قراءة فقط:")
+    print_fn(f"تقرير السجل ({_clean_print(path, 200)}) — قراءة فقط:")
     print_fn(f"- إجمالي السطور: {total}"
              + (f" (منها {malformed} تالفة)" if malformed else ""))
     for status in sorted(status_counts)[:50]:
-        print_fn(f"- الحالة {_clean_print(status, 80)}: {status_counts[status]}")
+        print_fn(f"- الحالة {status}: {status_counts[status]}")
     print_fn(f"- مرفوعات بعناوين عدّادات/واجهة ما تزال في السجل: {counter}")
     print_fn(f"- معرفات يوتيوب مكررة: {len(duplicates)}"
              f" ({extra} سجلاً زائداً)")
     if duplicates:
         shown = sorted(duplicates)[:10]
         print_fn("  أمثلة: " + "، ".join(
-            f"{vid}×{duplicates[vid]}" for vid in shown)
+            f"{_clean_print(vid, 32)}×{duplicates[vid]}" for vid in shown)
             + ("…" if len(duplicates) > len(shown) else ""))
     print_fn(f"- أقدم سجل: {_clean_print(oldest[1], 80) if oldest else '—'}")
     print_fn(f"- أحدث سجل: {_clean_print(newest[1], 80) if newest else '—'}")

@@ -148,7 +148,10 @@ def test_dry_run_cycle_processes_only_limit_and_defers_rest(monkeypatch, sandbox
         pages, settings, False)
 
     assert len(downloads) == 2
-    assert len(app.load_failed_queue()) == 3
+    queue_after = app.load_failed_queue()
+    # H8: dry-run requeues processed items fresh too — nothing is consumed.
+    assert len(queue_after) == 5
+    assert all(item.get("attempts", 0) == 0 for item in queue_after)
     assert any("محاكاة محدودة" in log for log in worker.logs)
 
 

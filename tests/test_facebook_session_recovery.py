@@ -161,6 +161,8 @@ def test_cookie_settings_can_be_saved_while_the_monitor_is_running(monkeypatch, 
         facebook_proxy_var = Value("")
         facebook_network_timeout_var = Value("12")
         _log = staticmethod(logs.append)
+        _ui_values_baseline = {}
+        _note_side_saved_values = app.App._note_side_saved_values
 
     app.App._save_facebook_cookie_settings(Worker())
 

@@ -41,6 +41,7 @@ from uploaderrors import (
     classify_upload_error,
 )
 from control_plane import (
+    AUTH_ERROR,
     UPLOAD_NOT_STARTED,
     UPLOAD_REJECTED,
     UPLOAD_RESULT_UNKNOWN,
@@ -89,16 +90,14 @@ def duration_ok(duration, min_sec, max_sec):
         return False, f"أطول من {max_sec} ثانية ({int(duration)}ث)"
     return True, ""
 
-def next_publish_time(min_delay, max_delay):
-    """جدولة تراكمية محفوظة — لا تتداخل مواعيد النشر حتى بين عمليات التشغيل.
+# Stored schedule horizon cap: a corrupt/far-future next_publish_at (or
+# slots burned by dry-runs/failures in older versions) must not push
+# every future upload months out. 30 days is far beyond any real queue
+# at the daily upload limit.
+MAX_PUBLISH_HORIZON_DAYS = 30
 
-    الحدود تأتي من config.ini محرَّر يدوياً أحياناً، ومسار CLI لا يمرّ على
-    validate_configuration (يتحقق منه حفظ الواجهة فقط)، فحدّان معكوسان
-    (SCHEDULE_MIN > SCHEDULE_MAX) كانا يُسقطان الدورة بـ ValueError من
-    randint. كذلك طابع state.json التالف/بلا منطقة زمنية كان يرفع TypeError
-    عند المقارنة مع أساس واعٍ. هنا تُطبَّع الحدود وتُفسَّر الساعة الساذجة
-    UTC كما في _receipt_timestamp، فلا يُسقط أيٌّ منهما الدورة.
-    """
+
+def _publish_bounds(min_delay, max_delay):
     try:
         low = int(min_delay)
     except (TypeError, ValueError, OverflowError):
@@ -111,9 +110,12 @@ def next_publish_time(min_delay, max_delay):
     high = max(0, high)
     if high < low:
         low, high = high, low
-    state = _app_hook("load_state")()
-    base = datetime.now(timezone.utc) + timedelta(minutes=5)
-    stored = state.get("next_publish_at")
+    return low, high
+
+
+def _stored_publish_base(state, now):
+    base = now + timedelta(minutes=5)
+    stored = state.get("next_publish_at") if isinstance(state, dict) else None
     if isinstance(stored, str) and stored:
         try:
             stored_dt = datetime.fromisoformat(stored)
@@ -124,9 +126,52 @@ def next_publish_time(min_delay, max_delay):
                 stored_dt = stored_dt.replace(tzinfo=timezone.utc)
             if stored_dt > base:
                 base = stored_dt
+    horizon = now + timedelta(days=MAX_PUBLISH_HORIZON_DAYS)
+    return min(base, horizon)
+
+
+def peek_publish_time(min_delay, max_delay):
+    """Compute the next schedule slot WITHOUT consuming it.
+
+    Dry-runs and failed uploads must not burn slots: the slot is only
+    stored via commit_publish_time() after a confirmed upload.
+    """
+    low, high = _publish_bounds(min_delay, max_delay)
+    now = datetime.now(timezone.utc)
+    state = _app_hook("load_state")()
+    base = _stored_publish_base(state, now)
     pub = base + timedelta(minutes=random.randint(low, high))
-    state["next_publish_at"] = pub.isoformat()
+    horizon = now + timedelta(days=MAX_PUBLISH_HORIZON_DAYS)
+    return min(pub, horizon)
+
+
+def commit_publish_time(publish_at):
+    """Store a confirmed upload's slot as the new schedule floor (capped)."""
+    if publish_at is None:
+        return None
+    if publish_at.tzinfo is None:
+        publish_at = publish_at.replace(tzinfo=timezone.utc)
+    now = datetime.now(timezone.utc)
+    horizon = now + timedelta(days=MAX_PUBLISH_HORIZON_DAYS)
+    capped = min(publish_at, horizon)
+    state = _app_hook("load_state")()
+    existing_base = _stored_publish_base(state, now)
+    # Never move the stored floor backwards, never beyond the horizon.
+    stored_value = min(max(existing_base, capped), horizon)
+    state["next_publish_at"] = stored_value.isoformat()
     _app_hook("save_state")(state)
+    return capped
+
+
+def next_publish_time(min_delay, max_delay):
+    """جدولة تراكمية محفوظة — لا تتداخل مواعيد النشر حتى بين عمليات التشغيل.
+
+    الحدود المعكوسة/التالفة والطابع بلا منطقة زمنية تُطبَّع فلا تُسقط
+    الدورة، ويُقصّ الأفق المخزّن. توافق خلفي: يحجز ويحفظ فوراً؛ الدورة
+    تستخدم peek/commit حتى لا تحرق المحاكاة/الفشل خانات.
+    """
+    pub = peek_publish_time(min_delay, max_delay)
+    commit_publish_time(pub)
     return pub
 
 def validate_media(path, log_cb=None, *, expected_duration=None):
@@ -428,7 +473,11 @@ def upload_video(youtube, video_data, privacy="private", playlist_id=None, tags=
                 if log_cb:
                     log_cb("رفض YouTube إنشاء جلسة الرفع (404/410)؛ لم يبدأ الرفع.")
                 return UPLOAD_NOT_STARTED
-            if kind in {"auth", "fatal"}:
+            if kind == "auth" or _http_status(error) == 401:
+                if log_cb:
+                    log_cb(f"فشل تفويض YouTube (401/403): {str(error)[:200]}")
+                return AUTH_ERROR
+            if kind == "fatal":
                 if log_cb:
                     log_cb(f"رفض YouTube طلب الرفع: {str(error)[:200]}")
                 return UPLOAD_REJECTED
@@ -455,16 +504,31 @@ def upload_video(youtube, video_data, privacy="private", playlist_id=None, tags=
                 log_cb(f"تعذّر تجهيز طلب الرفع: {error}")
             return UPLOAD_NOT_STARTED
 
+        quota_registered = False
         try:
             if before_upload is not None:
                 before_upload()
             if quota_manager is not None:
                 quota_manager.register()
+                quota_registered = True
         except Exception as error:
             logging.exception("تعذّر حفظ حالة الرفع قبل الاتصال")
             if log_cb:
                 log_cb(f"لم يبدأ الرفع؛ تعذر حفظ سجل العملية قبل الاتصال: {error}")
             return UPLOAD_NOT_STARTED
+
+        def refund_registered_quota():
+            # الحصة تُحجز قبل أول جزء؛ رفض قاطع من next_chunk (تفويض/حد
+            # قناة/حصة/رفض نهائي) يعني أنه لم يُنشر فيديو، فإبقاء الخصم
+            # يحرق مقعداً من الحد اليومي دون رفع. النتائج غير المؤكدة
+            # (انتهاء جلسة/انقطاع) لا تُرجع لأنها قد تكون نُشرت.
+            nonlocal quota_registered
+            if quota_registered and quota_manager is not None:
+                quota_registered = False
+                try:
+                    quota_manager.refund()
+                except Exception:
+                    logging.exception("تعذر إرجاع حصة رفع لم يُنشر")
 
         response = None
         chunk_failures = 0
@@ -479,13 +543,10 @@ def upload_video(youtube, video_data, privacy="private", playlist_id=None, tags=
                         log_cb("توقف الرفع بعد بدء جلسة YouTube؛ النتيجة غير مؤكدة، تحقق من YouTube Studio قبل إعادة المحاولة.")
                     else:
                         log_cb("أُوقف الرفع قبل إرسال أول جزء إلى YouTube؛ سيبقى آمناً لإعادة المحاولة.")
-                if not upload_request_started and quota_manager is not None:
-                    # الحصة تُحجز قبل أول جزء؛ إيقاف المستخدم هنا لم يستهلك
-                    # طلباً فعلياً، فإبقاء الخصم يحرق مقعداً كل إيقاف.
-                    try:
-                        quota_manager.refund()
-                    except Exception:
-                        logging.exception("تعذر إرجاع حصة رفع لم يبدأ")
+                if not upload_request_started:
+                    # إيقاف المستخدم قبل أول جزء لم يستهلك طلباً فعلياً،
+                    # فإبقاء الخصم يحرق مقعداً كل إيقاف.
+                    refund_registered_quota()
                 return UPLOAD_RESULT_UNKNOWN if upload_request_started else UPLOAD_NOT_STARTED
             try:
                 upload_request_started = True
@@ -493,10 +554,12 @@ def upload_video(youtube, video_data, privacy="private", playlist_id=None, tags=
             except HttpError as error:
                 kind = classify_upload_error(error)
                 if kind == "channel_limit":
+                    refund_registered_quota()
                     if log_cb:
                         log_cb("وصلت القناة إلى حدّ الرفع اليومي في YouTube.")
                     return "CHANNEL_LIMIT_ERROR"
                 if kind == "quota":
+                    refund_registered_quota()
                     if log_cb:
                         log_cb("نفدت حصة مشروع YouTube API.")
                     return "QUOTA_ERROR"
@@ -504,7 +567,13 @@ def upload_video(youtube, video_data, privacy="private", playlist_id=None, tags=
                     if log_cb:
                         log_cb("انتهت جلسة الرفع المستأنفة (404/410)؛ تعذّر الاستئناف بأمان. تحقق من YouTube Studio قبل أي إعادة.")
                     return UPLOAD_RESULT_UNKNOWN
-                if kind in {"auth", "fatal"}:
+                if kind == "auth" or _http_status(error) == 401:
+                    refund_registered_quota()
+                    if log_cb:
+                        log_cb(f"فشل تفويض YouTube (401/403): {str(error)[:200]}")
+                    return AUTH_ERROR
+                if kind == "fatal":
+                    refund_registered_quota()
                     if log_cb:
                         log_cb(f"رفض YouTube طلب الرفع: {str(error)[:200]}")
                     return UPLOAD_REJECTED

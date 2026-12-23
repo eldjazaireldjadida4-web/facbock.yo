@@ -20,6 +20,7 @@ import subprocess
 import sys
 import tempfile
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -32,6 +33,17 @@ CHECK_INTERVAL_HOURS = 24
 REQUEST_TIMEOUT = 10
 DOWNLOAD_TIMEOUT = 120
 _CHUNK_SIZE = 1024 * 1024
+# المضيفات الوحيدة المقبولة لرابط المثبّت: رابط الإصدار على github.com
+# يعيد التوجيه إلى أحد مضيفي أصول الإصدارات؛ أي مضيف آخر (حتى عبر
+# إعادة توجيه) يُرفض فلا يُنزَّل مثبّت من مصدر غير GitHub.
+ALLOWED_DOWNLOAD_HOSTS = frozenset({
+    "github.com",
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
+})
+# سقف مطلق لحجم المثبّت (الحالي نحو 47MB): يُفرض أثناء التنزيل لا بعده،
+# فلا يملأ ردّ خبيث/خاطئ القرص قبل أن يلاحظ فحص الحجم المعلن.
+MAX_INSTALLER_BYTES = 512 * 1024 * 1024
 
 
 class UpdateError(Exception):
@@ -53,6 +65,37 @@ class UpdateInfo:
 def is_frozen() -> bool:
     """صحيح عندما يعمل التطبيق من حزمة PyInstaller (لا من المصدر)."""
     return bool(getattr(sys, "frozen", False))
+
+
+def _is_allowed_download_url(url) -> bool:
+    """HTTPS على مضيف أصول إصدارات GitHub فقط، بلا بيانات اعتماد/منفذ غريب."""
+    if not isinstance(url, str) or not url:
+        return False
+    try:
+        parsed = urllib.parse.urlparse(url)
+        port = parsed.port
+    except ValueError:
+        return False
+    return (
+        parsed.scheme == "https"
+        and (parsed.hostname or "").lower() in ALLOWED_DOWNLOAD_HOSTS
+        and not parsed.username
+        and not parsed.password
+        and port in (None, 443)
+    )
+
+
+class _RestrictedRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """إعادة التوجيه مقيدة بالمضيفات المسموحة نفسها.
+
+    رابط github.com يحوّل شرعياً إلى release-assets.githubusercontent.com؛
+    تحويل إلى أي مضيف آخر يعني أن الرد ليس أصل إصدار GitHub فيُوقف.
+    """
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not _is_allowed_download_url(newurl):
+            raise UpdateError("أعاد خادم التنزيل التوجيه إلى مضيف غير مسموح.")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
 def parse_version(text) -> tuple[int, ...] | None:
@@ -131,12 +174,22 @@ def check_for_update(current_version, opener=None, timeout=REQUEST_TIMEOUT, on_e
         if asset is None or not asset.get("browser_download_url"):
             logging.warning("الإصدار %s بلا أصل مثبّت Windows؛ تخطيت فحص التحديثات.", release.get("tag_name"))
             return None
+        if not _is_allowed_download_url(str(asset["browser_download_url"])):
+            logging.warning("رابط مثبّت الإصدار %s على مضيف غير مسموح؛ تخطيت فحص التحديثات.", release.get("tag_name"))
+            return None
+        try:
+            asset_size = int(asset.get("size") or 0)
+        except (TypeError, ValueError):
+            asset_size = 0
+        if asset_size < 0 or asset_size > MAX_INSTALLER_BYTES:
+            logging.warning("حجم مثبّت الإصدار %s غير معقول؛ تخطيت فحص التحديثات.", release.get("tag_name"))
+            return None
         return UpdateInfo(
             version=".".join(str(n) for n in latest),
             tag=str(release["tag_name"]),
             html_url=str(release.get("html_url") or ""),
             download_url=str(asset["browser_download_url"]),
-            size=int(asset.get("size") or 0),
+            size=asset_size,
             body=str(release.get("body") or ""),
         )
     except Exception as error:  # noqa: BLE001 — الفحص لا يجوز أن يرفع أبداً
@@ -152,37 +205,75 @@ def download_installer(info, dest_dir=None, opener=None, progress_cb=None, timeo
     يرفع UpdateError عند أي عدم تطابق أو فشل شبكي، ويحذف أي ملف
     جزئي. ``progress_cb`` اختياري ويُستدعى بـ (المنزَّل، الإجمالي).
     """
-    if not info.download_url or not info.download_url.startswith("https://"):
-        raise UpdateError("رابط تنزيل المثبّت غير صالح.")
-    filename = info.download_url.rsplit("/", 1)[-1]
+    if not _is_allowed_download_url(info.download_url):
+        raise UpdateError("رابط تنزيل المثبّت غير صالح أو على مضيف غير مسموح.")
+    filename = urllib.parse.unquote(
+        urllib.parse.urlparse(info.download_url).path.rsplit("/", 1)[-1]
+    )
     if not filename.endswith(INSTALLER_ASSET_SUFFIX) or "/" in filename or "\\" in filename:
         raise UpdateError("اسم ملف المثبّت غير متوقع.")
+    try:
+        declared = int(info.size or 0)
+    except (TypeError, ValueError):
+        declared = 0
+    if declared < 0 or declared > MAX_INSTALLER_BYTES:
+        raise UpdateError("حجم المثبّت المعلن غير معقول.")
+    # السقف أثناء التدفق: المعلن إن وجد، وإلا السقف المطلق؛ تجاوزه يوقف
+    # التنزيل فوراً بدل إكماله ثم اكتشاف عدم التطابق بعد ملء القرص.
+    cap = declared if declared else MAX_INSTALLER_BYTES
     directory = Path(dest_dir) if dest_dir else Path(tempfile.gettempdir())
     directory.mkdir(parents=True, exist_ok=True)
-    target = directory / filename
-    fetch = opener or urllib.request.urlopen
+    # اسم مؤقت فريد: الاسم الثابت في مجلد مؤقت مشترك يتصادم مع تنزيل
+    # متزامن/بقايا قديمة ويمكن زرعه مسبقاً (رابط رمزي) قبل الكتابة.
+    fd, temp_name = tempfile.mkstemp(
+        dir=directory, prefix=filename[: -len(".exe")] + "-", suffix=".exe"
+    )
+    target = Path(temp_name)
+    if opener is not None:
+        fetch = opener
+    else:
+        fetch = urllib.request.build_opener(_RestrictedRedirectHandler()).open
     downloaded = 0
     try:
         request = urllib.request.Request(
             info.download_url, headers={"User-Agent": f"facbock-yo/{info.version}"}
         )
-        with fetch(request, timeout=timeout) as response, target.open("wb") as handle:
+        with fetch(request, timeout=timeout) as response, os.fdopen(fd, "wb") as handle:
+            fd = None
+            headers = getattr(response, "headers", None)
+            content_length = None
+            if headers is not None:
+                try:
+                    content_length = int(headers.get("Content-Length"))
+                except (AttributeError, TypeError, ValueError):
+                    content_length = None
+            if content_length is not None and content_length > cap:
+                raise UpdateError("حجم المثبّت المعلن من الخادم يتجاوز السقف المسموح.")
             while True:
                 chunk = response.read(_CHUNK_SIZE)
                 if not chunk:
                     break
+                if downloaded + len(chunk) > cap:
+                    raise UpdateError(
+                        f"تجاوز تنزيل المثبّت السقف المسموح ({cap} بايت)؛ أُوقف أثناء التنزيل."
+                    )
                 handle.write(chunk)
                 downloaded += len(chunk)
                 if progress_cb is not None:
-                    progress_cb(downloaded, info.size)
+                    progress_cb(downloaded, declared)
     except UpdateError:
+        if fd is not None:
+            os.close(fd)
+        _remove_quietly(target)
         raise
     except Exception as error:  # noqa: BLE001 — أي فشل شبكي يتحول إلى UpdateError
+        if fd is not None:
+            os.close(fd)
         _remove_quietly(target)
         raise UpdateError(f"تعذر تنزيل المثبّت ({type(error).__name__}).") from error
-    if info.size and downloaded != info.size:
+    if declared and downloaded != declared:
         _remove_quietly(target)
-        raise UpdateError(f"حجم المثبّت المنزَّل ({downloaded}) لا يطابق المعلن ({info.size}).")
+        raise UpdateError(f"حجم المثبّت المنزَّل ({downloaded}) لا يطابق المعلن ({declared}).")
     with target.open("rb") as handle:
         magic = handle.read(2)
     if magic != b"MZ":

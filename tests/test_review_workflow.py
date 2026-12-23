@@ -57,7 +57,9 @@ def review_cycle(monkeypatch, tmp_path):
     monkeypatch.setattr(app, "load_seen_ids", lambda: set())
     monkeypatch.setattr(app, "load_failed_queue", lambda: [])
     monkeypatch.setattr(app, "UPLOAD_RECEIPTS_FILE", str(tmp_path / "upload_receipts.json"))
-    monkeypatch.setattr(app, "save_failed_queue", lambda items: queued.extend(items))
+    def _save_queue(items):
+        queued[:] = list(items)  # snapshot semantics: each save replaces disk state
+    monkeypatch.setattr(app, "save_failed_queue", _save_queue)
     monkeypatch.setattr(app, "save_seen_id", seen_ids.append)
     monkeypatch.setattr(app, "save_uploaded_id", uploaded_ids.append)
     def store_history(record):
@@ -171,10 +173,12 @@ def test_stop_during_retry_download_preserves_current_retry(review_cycle, monkey
         review_cycle["context"], review_cycle["pages"], review_cycle["settings"], False
     )
 
-    queued_item = next(item for batch in saved for item in batch if item["id"] == "queued-1")
+    # C1: item is on disk from the pre-processing merge save; stop preserves
+    # its prior status/attempts instead of fabricating a deferred marker.
+    queued_item = next(item for item in saved[-1] if item["id"] == "queued-1")
     assert result[0] == 0
     assert queued_item["attempts"] == 2
-    assert queued_item["last_error"] == "مؤجل"
+    assert queued_item["last_error"] == "temporary network failure"
 
 
 def test_ambiguous_upload_is_held_and_never_counted_as_success(review_cycle, monkeypatch):
@@ -585,10 +589,14 @@ def test_channel_duplicate_blocks_noninteractive_upload(review_cycle, monkeypatc
     assert review_cycle["seen_ids"] == []
     assert review_cycle["uploaded_ids"] == []
     assert review_cycle["histories"][-1]["status"] == "duplicate_review_required"
-    assert review_cycle["queued"] == [{
-        "id": "reel-1", "url": "https://www.facebook.com/reel/reel-1",
-        "page": "Page", "attempts": 0, "last_error": "duplicate_review_required",
-    }]
+    # Policy hold keeps full fields and is saved immediately (4.49.58).
+    assert len(review_cycle["queued"]) == 1
+    hold = review_cycle["queued"][0]
+    assert hold["id"] == "reel-1"
+    assert hold["url"] == "https://www.facebook.com/reel/reel-1"
+    assert hold["page"] == "Page"
+    assert hold["attempts"] == 0
+    assert hold["last_error"] == "duplicate_review_required"
 
 
 

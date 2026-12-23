@@ -42,7 +42,7 @@ def _release_payload(tag="v4.49.30", asset_size=1030, asset_name=None):
             "assets": [
                 {
                     "name": asset_name or f"facbock-yo-{tag.lstrip('vV')}-windows-x86_64-setup.exe",
-                    "browser_download_url": "https://example.com/facbock-yo-4.49.30-windows-x86_64-setup.exe",
+                    "browser_download_url": "https://github.com/facbock-yo-4.49.30-windows-x86_64-setup.exe",
                     "size": asset_size,
                 }
             ],
@@ -135,7 +135,7 @@ def test_download_installer_verifies_size_and_pe_magic(tmp_path):
         version="4.49.30",
         tag="v4.49.30",
         html_url="https://example.com/r",
-        download_url="https://example.com/facbock-yo-4.49.30-windows-x86_64-setup.exe",
+        download_url="https://github.com/facbock-yo-4.49.30-windows-x86_64-setup.exe",
         size=len(payload),
     )
     progress = []
@@ -153,7 +153,7 @@ def test_download_installer_rejects_size_mismatch_and_removes_partial(tmp_path):
         version="4.49.30",
         tag="v4.49.30",
         html_url="https://example.com/r",
-        download_url="https://example.com/facbock-yo-4.49.30-windows-x86_64-setup.exe",
+        download_url="https://github.com/facbock-yo-4.49.30-windows-x86_64-setup.exe",
         size=9999,
     )
     with pytest.raises(UpdateError):
@@ -167,7 +167,7 @@ def test_download_installer_rejects_non_pe_file(tmp_path):
         version="4.49.30",
         tag="v4.49.30",
         html_url="https://example.com/r",
-        download_url="https://example.com/facbock-yo-4.49.30-windows-x86_64-setup.exe",
+        download_url="https://github.com/facbock-yo-4.49.30-windows-x86_64-setup.exe",
         size=len(payload),
     )
     with pytest.raises(UpdateError):

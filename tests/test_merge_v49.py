@@ -134,7 +134,8 @@ def test_upload_auth_error_no_retry(monkeypatch, tmp_path: Path) -> None:
     f.write_bytes(b"video-bytes")
     monkeypatch.setattr(app.time, "sleep", lambda *_a: None)
     yt = FlakyYouTube([_http_error(403, "")])
-    assert app.upload_video(yt, {"file": str(f), "title": "t", "desc": "d"}) == app.UPLOAD_REJECTED
+    # 4.49.58 H7: auth failure is its own result so the cycle circuit-breaks.
+    assert app.upload_video(yt, {"file": str(f), "title": "t", "desc": "d"}) == app.AUTH_ERROR
     assert yt.calls == 1
 
 

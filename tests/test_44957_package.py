@@ -10,9 +10,20 @@ import local_transcription as transcription
 from settings_validation import validate_configuration
 
 
-def test_runtime_status_available(monkeypatch):
+def _real_spec(tmp_path, name):
+    pkg = tmp_path / name
+    pkg.mkdir(parents=True, exist_ok=True)
+    (pkg / "__init__.py").write_text("", encoding="utf-8")
+    (pkg / "submodule.py").write_text("", encoding="utf-8")
+    return SimpleNamespace(
+        origin=str(pkg / "__init__.py"),
+        submodule_search_locations=[str(pkg)],
+    )
+
+
+def test_runtime_status_available(monkeypatch, tmp_path):
     monkeypatch.setattr(transcription.importlib.util, "find_spec",
-                        lambda name: object())
+                        lambda name: _real_spec(tmp_path, name))
     status = transcription.transcription_runtime_status()
     assert status["available"] is True
     assert status["guidance"] == ""
@@ -103,10 +114,10 @@ def test_runtime_status_survives_broken_module_spec(monkeypatch):
     assert "faster_whisper" in status["missing"]
 
 
-def test_runtime_status_partial_install_is_not_available(monkeypatch):
+def test_runtime_status_partial_install_is_not_available(monkeypatch, tmp_path):
     monkeypatch.setattr(
         transcription.importlib.util, "find_spec",
-        lambda name: None if name == "ctranslate2" else object())
+        lambda name: None if name == "ctranslate2" else _real_spec(tmp_path, name))
     status = transcription.transcription_runtime_status()
     assert status["available"] is False
     assert status["missing"] == ["ctranslate2"]

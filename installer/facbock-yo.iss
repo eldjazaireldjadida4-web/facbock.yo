@@ -1,12 +1,12 @@
 ; Inno Setup script for facbock.yo (FB → YouTube Uploader Pro).
 ; Compile on Windows after building the bundle (build_windows.bat):
-;   "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" /DAppVersion=4.49.57 installer\facbock-yo.iss
+;   "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" /DAppVersion=4.49.58 installer\facbock-yo.iss
 ; or let the GitHub release workflow do it (.github/workflows/release.yml).
 ; The version is passed in with /DAppVersion; the default below must stay
 ; in sync with version.py (tests/test_packaging.py enforces this).
 
 #ifndef AppVersion
-  #define AppVersion "4.49.57"
+  #define AppVersion "4.49.58"
 #endif
 #define AppName "facbock.yo — FB to YouTube Uploader Pro"
 #define AppPublisher "eldjazaireldjadida4-web"
@@ -69,21 +69,102 @@ Filename: "{app}\facbock-yo.exe"; Description: "Launch facbock.yo"; Flags: posti
 [Code]
 { After an upgrade the installer closes the running bridge to replace
   the exe; relaunch it when autostart+enabled are set in config.ini so
-  the bridge does not stay dead until next login. }
+  the bridge does not stay dead until next login.
+
+  The config is parsed section-aware, line by line, instead of searching
+  for one exact spelling: 'enabled=true', 'ENABLED = True', tabs around
+  the '=' and the other configparser truthy values (1/yes/on) must all
+  count, and an 'enabled' key in some other section must not. }
+function IniValueIsTrue(Value: string): Boolean;
+var
+  CommentPos: Integer;
+begin
+  { Drop a trailing inline comment, then compare case-insensitively. }
+  CommentPos := Pos(';', Value);
+  if CommentPos > 0 then
+    Value := Copy(Value, 1, CommentPos - 1);
+  CommentPos := Pos('#', Value);
+  if CommentPos > 0 then
+    Value := Copy(Value, 1, CommentPos - 1);
+  Value := Lowercase(Trim(Value));
+  Result := (Value = 'true') or (Value = '1') or
+            (Value = 'yes') or (Value = 'on');
+end;
+
+function BridgeFlagEnabled(Lines: TStringList; KeyName: string): Boolean;
+var
+  I: Integer;
+  Line: string;
+  Section: string;
+  Key: string;
+  Value: string;
+  DelimPos: Integer;
+  ColonPos: Integer;
+  ClosePos: Integer;
+  InBridgeSection: Boolean;
+begin
+  Result := False;
+  InBridgeSection := False;
+  for I := 0 to Lines.Count - 1 do
+  begin
+    Line := Trim(Lines[I]);
+    if Line = '' then
+    begin
+      { Blank line: nothing to parse. }
+    end
+    else if (Line[1] = ';') or (Line[1] = '#') then
+    begin
+      { Comment line: ignore, even if it mentions enabled=true. }
+    end
+    else if Line[1] = '[' then
+    begin
+      ClosePos := Pos(']', Line);
+      if ClosePos > 2 then
+        Section := Lowercase(Trim(Copy(Line, 2, ClosePos - 2)))
+      else
+        Section := '';
+      InBridgeSection := Section = 'bridge';
+    end
+    else if InBridgeSection then
+    begin
+      { configparser accepts '=' or ':'; spaces/tabs around either are
+        optional, so split on the delimiter and trim both sides. }
+      DelimPos := Pos('=', Line);
+      ColonPos := Pos(':', Line);
+      if (ColonPos > 0) and ((DelimPos = 0) or (ColonPos < DelimPos)) then
+        DelimPos := ColonPos;
+      if DelimPos > 1 then
+      begin
+        Key := Lowercase(Trim(Copy(Line, 1, DelimPos - 1)));
+        Value := Copy(Line, DelimPos + 1, Length(Line) - DelimPos);
+        if Key = KeyName then
+          Result := IniValueIsTrue(Value);
+      end;
+    end;
+  end;
+end;
+
 procedure CurStepChanged(CurStep: TSetupStep);
 var
-  ConfigText: AnsiString;
-  Lower: string;
+  ConfigPath: string;
+  Lines: TStringList;
   ResultCode: Integer;
 begin
   if CurStep = ssPostInstall then
   begin
-    if LoadStringFromFile(ExpandConstant('{app}\config.ini'), ConfigText) then
+    ConfigPath := ExpandConstant('{app}\config.ini');
+    if FileExists(ConfigPath) then
     begin
-      Lower := Lowercase(string(ConfigText));
-      if (Pos('autostart = true', Lower) > 0) and (Pos('enabled = true', Lower) > 0) then
-        Exec(ExpandConstant('{app}\facbock-yo.exe'), '--bridge-autostart-run',
-             ExpandConstant('{app}'), SW_HIDE, ewNoWait, ResultCode);
+      Lines := TStringList.Create;
+      try
+        Lines.LoadFromFile(ConfigPath);
+        if BridgeFlagEnabled(Lines, 'enabled') and
+           BridgeFlagEnabled(Lines, 'autostart') then
+          Exec(ExpandConstant('{app}\facbock-yo.exe'), '--bridge-autostart-run',
+               ExpandConstant('{app}'), SW_HIDE, ewNoWait, ResultCode);
+      finally
+        Lines.Free;
+      end;
     end;
   end;
 end;

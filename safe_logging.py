@@ -17,7 +17,9 @@ _SENSITIVE_KEYS = frozenset({
 })
 _URL_RE = re.compile(r"https?://[^\s<>\"']+", re.IGNORECASE)
 _ASSIGNMENT_RE = re.compile(
-    r"(?i)([\"']?(?:access[_-]?token|refresh[_-]?token|id[_-]?token|token|password|passwd|client[_-]?secret|api[_-]?key|apikey|authorization|cookie|set-cookie|bot[_-]?token|secret|secret[_-]?key|private[_-]?key|proxy|auth|key|xs|c_user|sessionid|session[_-]?key|code)[\"']?\s*[:=]\s*)([\"']?)"
+    # datr/sb/fr كوكيز جلسة فيسبوك: إسنادها العاري خارج ترويسة Cookie
+    # («datr=...; sb=...») كان يمر مكشوفاً (4.49.58).
+    r"(?i)([\"']?(?:access[_-]?token|refresh[_-]?token|id[_-]?token|token|password|passwd|client[_-]?secret|api[_-]?key|apikey|authorization|cookie|set-cookie|bot[_-]?token|secret|secret[_-]?key|private[_-]?key|proxy|auth|key|xs|c_user|datr|sb|fr|sessionid|session[_-]?key|code)[\"']?\s*[:=]\s*)([\"']?)"
     # لا تبتلع كلمة المخطط (Basic/Bearer) وحدها فتترك الرمز مكشوفاً
     r"(?!(?:basic|bearer|digest|apikey|token|oauth)\b)(?:(?<=\")[^\"]*(?=\")|(?<=')[^']*(?=')|[^\s,;&\"']+)([\"']?)"
 )
@@ -25,7 +27,8 @@ _BEARER_RE = re.compile(r"(?i)(\bBearer\s+)[A-Za-z0-9._~+/=-]+")
 _BASIC_RE = re.compile(r"(?i)(\bBasic\s+)[A-Za-z0-9+/=]{8,}")
 _TELEGRAM_BOT_RE = re.compile(r"(?i)(/bot)[A-Za-z0-9:_-]{20,}")
 _KEY_TOKEN_RE = re.compile(
-    r"(?i)\b(?:AIza[0-9A-Za-z_-]{20,}|ya29\.[0-9A-Za-z_-]+|gh[pousr]_[A-Za-z0-9_]{20,}|"
+    # GOCSPX- سر عميل Google OAuth: يظهر عارياً في رسائل خطأ/إعدادات.
+    r"(?i)\b(?:GOCSPX-[0-9A-Za-z_-]{10,}|AIza[0-9A-Za-z_-]{20,}|ya29\.[0-9A-Za-z_-]+|gh[pousr]_[A-Za-z0-9_]{20,}|"
     r"sk-[A-Za-z0-9_-]{20,}|sk_(?:live|test)_[A-Za-z0-9]{16,}|EA[A-Za-z0-9_-]{32,}|"
     r"AQ\.[A-Za-z0-9_-]{20,}|github_pat_[A-Za-z0-9_]{20,}|"
     r"\d{8,10}:AA[A-Za-z0-9_-]{30,})\b"

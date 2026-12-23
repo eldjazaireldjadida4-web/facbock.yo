@@ -106,7 +106,43 @@ def _boolean(cfg: configparser.ConfigParser, section: str, key: str, fallback: b
         return fallback
 
 
-def validate_configuration(cfg: configparser.ConfigParser) -> list[str]:
+# قيم تعدادية مجهولة موجودة أصلاً على القرص (كتبها إصدار أحدث أو يدوياً)
+# لا يجب أن تمنع كل حفظ لاحق من الواجهة — حتى إطفاء الجسر. عند تمرير
+# grandfathered_values (لقطة ما قبل الحفظ) تُعفى القيمة المجهولة فقط إن
+# بقيت كما هي على القرص؛ أي قيمة مجهولة جديدة أو معدّلة في هذا الحفظ
+# تُرفض كما قبل. الإعفاء مقصور على هذه المفاتيح التعدادية: أخطاء الأنواع
+# والنطاقات والجسر وغيرها تبقى رافضة حتى لو كانت سابقة على القرص.
+_GRANDFATHERABLE_ENUMS = frozenset({
+    ("SETTINGS", "PRIVACY"),
+    ("STUDIO", "RIGHTS_GATE_MODE"),
+    ("STUDIO", "RIGHTS_OPERATOR_BASIS"),
+    ("STUDIO", "CATEGORY"),
+    ("AI", "TRANSCRIPTION_MODEL"),
+    ("AI", "TRANSCRIPTION_DEVICE"),
+    ("AI", "MODEL"),
+})
+# مفاتيح تُطبَّع لحروف صغيرة في التحقق والتشغيل؛ مقارنتها باللقطة كذلك
+# حتى لا يُعدّ مجرد اختلاف حالة الأحرف (CUDA→cuda) تغييراً من المستخدم.
+_CASE_INSENSITIVE_ENUMS = _GRANDFATHERABLE_ENUMS - {("STUDIO", "CATEGORY"), ("AI", "MODEL")}
+
+
+def _is_grandfathered(grandfathered_values, section: str, key: str, current: str) -> bool:
+    """هل القيمة الحالية هي نفسها قيمة ما قبل الحفظ على القرص؟"""
+    if not grandfathered_values or (section, key) not in _GRANDFATHERABLE_ENUMS:
+        return False
+    if (section, key) not in grandfathered_values:
+        return False
+    previous = str(grandfathered_values[(section, key)] or "").strip()
+    current = str(current or "").strip()
+    if (section, key) in _CASE_INSENSITIVE_ENUMS:
+        return previous.lower() == current.lower()
+    return previous == current
+
+
+def validate_configuration(
+    cfg: configparser.ConfigParser,
+    grandfathered_values: dict | None = None,
+) -> list[str]:
     errors: list[str] = []
     for section, key in BOOLEAN_SETTINGS:
         if not cfg.has_option(section, key):
@@ -148,23 +184,32 @@ def validate_configuration(cfg: configparser.ConfigParser) -> list[str]:
         if os.path.lexists(candidate) and not os.path.isdir(candidate):
             errors.append("SETTINGS.VIDEO_DIRECTORY موجود لكنه ليس مجلداً؛ اختر مجلداً صالحاً.")
     privacy = _get(cfg, "SETTINGS", "PRIVACY", "private").lower()
-    if privacy not in {"private", "unlisted", "public"}:
+    privacy_grandfathered = privacy not in {"private", "unlisted", "public"} and _is_grandfathered(
+        grandfathered_values, "SETTINGS", "PRIVACY", privacy)
+    if privacy not in {"private", "unlisted", "public"} and not privacy_grandfathered:
         errors.append("SETTINGS.PRIVACY يجب أن تكون private أو unlisted أو public.")
     rights_mode = _get(cfg, "STUDIO", "RIGHTS_GATE_MODE", "strict").lower()
-    if rights_mode not in {"strict", "operator_confirmed"}:
+    rights_mode_grandfathered = rights_mode not in {"strict", "operator_confirmed"} and _is_grandfathered(
+        grandfathered_values, "STUDIO", "RIGHTS_GATE_MODE", rights_mode)
+    if rights_mode not in {"strict", "operator_confirmed"} and not rights_mode_grandfathered:
         errors.append("STUDIO.RIGHTS_GATE_MODE يجب أن تكون strict أو operator_confirmed.")
     rights_basis = _get(cfg, "STUDIO", "RIGHTS_OPERATOR_BASIS", "owned").lower()
-    if rights_basis not in RIGHTS_BASIS_LABELS:
+    rights_basis_grandfathered = rights_basis not in RIGHTS_BASIS_LABELS and _is_grandfathered(
+        grandfathered_values, "STUDIO", "RIGHTS_OPERATOR_BASIS", rights_basis)
+    if rights_basis not in RIGHTS_BASIS_LABELS and not rights_basis_grandfathered:
         errors.append("STUDIO.RIGHTS_OPERATOR_BASIS غير صالح.")
     category = _get(cfg, "STUDIO", "CATEGORY", "25").strip()
-    if category and category not in YOUTUBE_CATEGORY_IDS:
+    if category and category not in YOUTUBE_CATEGORY_IDS and not _is_grandfathered(
+            grandfathered_values, "STUDIO", "CATEGORY", category):
         errors.append("STUDIO.CATEGORY ليس معرّف تصنيف صالحاً في YouTube.")
     tags = _get(cfg, "STUDIO", "TAGS", "")
     transcription_model = _get(cfg, "AI", "TRANSCRIPTION_MODEL", "base").lower()
-    if transcription_model not in LOCAL_TRANSCRIPTION_MODELS:
+    if transcription_model not in LOCAL_TRANSCRIPTION_MODELS and not _is_grandfathered(
+            grandfathered_values, "AI", "TRANSCRIPTION_MODEL", transcription_model):
         errors.append("AI.TRANSCRIPTION_MODEL يجب أن تكون tiny أو base أو small.")
     transcription_device = _get(cfg, "AI", "TRANSCRIPTION_DEVICE", "auto").lower()
-    if transcription_device not in LOCAL_TRANSCRIPTION_DEVICES:
+    if transcription_device not in LOCAL_TRANSCRIPTION_DEVICES and not _is_grandfathered(
+            grandfathered_values, "AI", "TRANSCRIPTION_DEVICE", transcription_device):
         errors.append("AI.TRANSCRIPTION_DEVICE يجب أن تكون auto أو cpu أو cuda.")
     ai_model = _get(cfg, "AI", "MODEL", "").strip()
     if ai_model:
@@ -172,7 +217,8 @@ def validate_configuration(cfg: configparser.ConfigParser) -> list[str]:
         # التحقق مستقلاً عن ترتيب الاستيراد.
         from ai_client import GEMINI_MODELS
 
-        if ai_model not in GEMINI_MODELS:
+        if ai_model not in GEMINI_MODELS and not _is_grandfathered(
+                grandfathered_values, "AI", "MODEL", ai_model):
             errors.append(f"AI.MODEL غير مدعوم؛ القيم المقبولة: {', '.join(GEMINI_MODELS)}.")
 
     if len(tags) > 500:
@@ -208,21 +254,28 @@ def validate_configuration(cfg: configparser.ConfigParser) -> list[str]:
     schedule_enabled = _boolean(cfg, "STUDIO", "SCHEDULE", False)
     allow_public = _boolean(cfg, "SAFETY", "ALLOW_PUBLIC_AUTOMATION", False)
     dry_run = _boolean(cfg, "SETTINGS", "DRY_RUN", False)
+    # أخطاء مشتقة من قيمة تعدادية معفاة وحدها لا تمنع الحفظ أيضاً:
+    # خصوصية مجهولة سابقة تُعامل private (الأكثر تقييداً) لهذا الفحص،
+    # ووضع حقوق مجهول سابق لا يُفعّل operator_confirmed في التشغيل
+    # (البوابة تبقى مغلقة كـstrict) فتخطي فحص الإقرار الآلي لا يفتح
+    # رفعاً؛ وأساس مجهول سابق يُعامل owned لفحص البيان/الدليل فقط.
+    # بقية الفحوص المستقلة (جدولة بلا معاينة، بيان فارغ...) تبقى.
     errors.extend(validate_publication_controls(
-        privacy,
+        "private" if privacy_grandfathered else privacy,
         schedule_enabled,
         review_before_upload,
         allow_public,
         dry_run=dry_run,
     ))
-    errors.extend(validate_automatic_rights_settings({
-        "rights_gate_mode": rights_mode,
-        "review_before_upload": review_before_upload,
-        "dry_run": dry_run,
-        "rights_operator_basis": rights_basis,
-        "rights_operator_statement": _get(cfg, "STUDIO", "RIGHTS_OPERATOR_STATEMENT"),
-        "rights_operator_evidence": _get(cfg, "STUDIO", "RIGHTS_OPERATOR_EVIDENCE"),
-    }))
+    if not rights_mode_grandfathered:
+        errors.extend(validate_automatic_rights_settings({
+            "rights_gate_mode": rights_mode,
+            "review_before_upload": review_before_upload,
+            "dry_run": dry_run,
+            "rights_operator_basis": "owned" if rights_basis_grandfathered else rights_basis,
+            "rights_operator_statement": _get(cfg, "STUDIO", "RIGHTS_OPERATOR_STATEMENT"),
+            "rights_operator_evidence": _get(cfg, "STUDIO", "RIGHTS_OPERATOR_EVIDENCE"),
+        }))
     # جسر التقارير: مفعّلاً بلا رمز قوي يعني واجهة تحكم مكشوفة؛ ارفض الحفظ.
     # ورمز غير لاتيني مكتوب يدوياً كان يعطّل الجسر؛ ارفضه برسالة واضحة.
     if _boolean(cfg, "BRIDGE", "AUTOSTART", False) and not _boolean(cfg, "BRIDGE", "ENABLED", False):
