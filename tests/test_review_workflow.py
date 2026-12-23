@@ -1358,7 +1358,7 @@ def test_local_transcript_enriches_ai_without_rewriting_source_title(review_cycl
     monkeypatch.setattr(
         app,
         "transcribe_video_file",
-        lambda path, model, _log, _stop: transcription_calls.append((path, model))
+        lambda path, model, _log, _stop, **_kw: transcription_calls.append((path, model))
         or "المذيع يشرح تفاصيل المباراة والنتيجة النهائية.",
     )
     monkeypatch.setattr(

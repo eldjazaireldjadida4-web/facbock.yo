@@ -7,6 +7,7 @@ from urllib.parse import urlsplit
 
 from content_safety import RIGHTS_BASIS_LABELS, validate_automatic_rights_settings
 from control_plane import validate_publication_controls
+from local_transcription import SUPPORTED_DEVICES as LOCAL_TRANSCRIPTION_DEVICES
 from local_transcription import SUPPORTED_MODELS as LOCAL_TRANSCRIPTION_MODELS
 
 
@@ -162,6 +163,9 @@ def validate_configuration(cfg: configparser.ConfigParser) -> list[str]:
     transcription_model = _get(cfg, "AI", "TRANSCRIPTION_MODEL", "base").lower()
     if transcription_model not in LOCAL_TRANSCRIPTION_MODELS:
         errors.append("AI.TRANSCRIPTION_MODEL يجب أن تكون tiny أو base أو small.")
+    transcription_device = _get(cfg, "AI", "TRANSCRIPTION_DEVICE", "auto").lower()
+    if transcription_device not in LOCAL_TRANSCRIPTION_DEVICES:
+        errors.append("AI.TRANSCRIPTION_DEVICE يجب أن تكون auto أو cpu أو cuda.")
     ai_model = _get(cfg, "AI", "MODEL", "").strip()
     if ai_model:
         # استيراد مؤجّل: ai_client لا يعتمد على هذا الملف، لكنه يبقي

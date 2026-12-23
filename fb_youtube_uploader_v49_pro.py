@@ -1,6 +1,6 @@
 """
 ╔══════════════════════════════════════════════════════════════╗
-║   FB → YouTube Uploader  v4.49.56 PRO — Reliable Core      ║
+║   FB → YouTube Uploader  v4.49.57 PRO — Reliable Core      ║
 ║   سجل رفع آمن • سحب أوضح • إعدادات اعتماديات موحّدة         ║
 ╚══════════════════════════════════════════════════════════════╝
 """
@@ -48,9 +48,11 @@ from upload_pipeline import (
 )
 from local_transcription import (
     LocalTranscriptionError,
+    SUPPORTED_DEVICES as TRANSCRIPTION_DEVICES,
     SUPPORTED_MODELS as TRANSCRIPTION_MODELS,
     TranscriptionCancelled,
     transcribe_video_file,
+    transcription_runtime_status,
 )
 from safe_logging import SecureRotatingFileHandler, mask_secret, redact_sensitive_text, secure_log_handler
 from settings_validation import validate_configuration
@@ -3701,6 +3703,7 @@ class App:
             ("AI", "STYLE"): self.ai_style_var.get(),
             ("AI", "TRANSCRIBE_LOCAL"): b(self.local_transcription_var),
             ("AI", "TRANSCRIPTION_MODEL"): self.transcription_model_var.get(),
+            ("AI", "TRANSCRIPTION_DEVICE"): self.transcription_device_var.get(),
             ("SAFETY", "ENABLED"): b(self.content_review_enabled_var),
             ("SAFETY", "ALLOW_PUBLIC_AUTOMATION"): b(self.allow_public_automation_var),
             ("SAFETY", "CUTTER_ROOT"): self.cutter_root_var.get().strip(),
@@ -4008,6 +4011,11 @@ class App:
                     onoff(self.local_transcription_var, v)
                 elif (section, key) == ("AI", "TRANSCRIPTION_MODEL"):
                     choice(self.transcription_model_var, v, TRANSCRIPTION_MODELS)
+                elif (section, key) == ("AI", "TRANSCRIPTION_DEVICE"):
+                    # config يقبل CUDA بأي حالة أحرف (التحقق وCLI يطبّعان)؛
+                    # بلا تطبيع هنا كانت الواجهة تعيدها auto عند أول حفظ.
+                    choice(self.transcription_device_var,
+                           str(v).strip().lower(), TRANSCRIPTION_DEVICES)
                 elif (section, key) == ("SAFETY", "ENABLED"):
                     safety_value = str(v).strip().lower()
                     if safety_value in ("1", "true", "yes", "on"):
@@ -4565,6 +4573,12 @@ class App:
         ttk.Combobox(
             r_transcription, textvariable=self.transcription_model_var,
             state="readonly", width=12, values=TRANSCRIPTION_MODELS,
+        ).pack(side="left", padx=8)
+        tk.Label(r_transcription, text="الجهاز:", bg=CARD, fg=TXT).pack(side="left", padx=(14, 0))
+        self.transcription_device_var = tk.StringVar(value="auto")
+        ttk.Combobox(
+            r_transcription, textvariable=self.transcription_device_var,
+            state="readonly", width=10, values=TRANSCRIPTION_DEVICES,
         ).pack(side="left", padx=8)
         tk.Label(
             inn,
@@ -7032,6 +7046,11 @@ class App:
             "ai_style": self.ai_style_var.get(),
             "local_transcription_enabled": self.local_transcription_var.get(),
             "transcription_model": self.transcription_model_var.get(),
+            "transcription_device": (
+                self.transcription_device_var.get()
+                if self.transcription_device_var.get() in TRANSCRIPTION_DEVICES
+                else "auto"
+            ),
             # ── الاستوديو ──
             "title_optimize": self.title_opt_var.get(),
             "preserve_facebook_title": self.preserve_facebook_title_var.get(),
@@ -7875,6 +7894,7 @@ class App:
                             settings.get("transcription_model", "base"),
                             self._log,
                             self._stop,
+                            device=settings.get("transcription_device", "auto"),
                         )
                         if transcript:
                             video_data["transcript"] = transcript
@@ -9357,6 +9377,7 @@ UI_KEYS = [
     ("AI", "STYLE", "احترافي متوازن"),
     ("AI", "TRANSCRIBE_LOCAL", "false"),
     ("AI", "TRANSCRIPTION_MODEL", "base"),
+    ("AI", "TRANSCRIPTION_DEVICE", "auto"),
     ("SAFETY", "ENABLED", "false"),
     ("SAFETY", "ALLOW_PUBLIC_AUTOMATION", "false"),
 
@@ -9535,6 +9556,11 @@ def build_cli_settings(cfg=None):
             if g("AI", "TRANSCRIPTION_MODEL", "base").strip().lower() in TRANSCRIPTION_MODELS
             else "base"
         ),
+        "transcription_device": (
+            g("AI", "TRANSCRIPTION_DEVICE", "auto").strip().lower()
+            if g("AI", "TRANSCRIPTION_DEVICE", "auto").strip().lower() in TRANSCRIPTION_DEVICES
+            else "auto"
+        ),
         "dry_run": gb("SETTINGS", "DRY_RUN", False),
         "dry_run_limit": gi("SETTINGS", "DRY_RUN_LIMIT", DEFAULT_DRY_RUN_LIMIT),
         "shorts_first": gb("SETTINGS", "SHORTS_FIRST", True),
@@ -9607,6 +9633,16 @@ def _collect_cli_preflight(settings):
                       f"(من {health['total']})")
         else:
             report = f"{report}\n[تحذير] مفاتيح Gemini — لا توجد مفاتيح؛ ستُستخدم العناوين الاحتياطية"
+    if settings.get("local_transcription_enabled"):
+        runtime = transcription_runtime_status()
+        if runtime["available"]:
+            report = (f"{report}\n[معلومة] التفريغ المحلي — الحزمة متاحة، "
+                      f"النموذج {settings.get('transcription_model', 'base')}، "
+                      f"الجهاز {settings.get('transcription_device', 'auto')}؛ "
+                      "الأوزان تُنزّل عند أول استخدام.")
+        else:
+            report = (f"{report}\n[تحذير] التفريغ المحلي مفعّل لكن الحزمة غير "
+                      f"متاحة؛ سيُتخطى التفريغ. {runtime['guidance']}")
     if errors:
         report = f"{report}\n\nإعدادات التشغيل الآلي:\n" + "\n".join(f"• {error}" for error in errors)
         code = 2

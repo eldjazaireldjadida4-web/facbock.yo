@@ -211,7 +211,7 @@ def test_cancelled_transcription_closes_the_segment_generator(tmp_path, monkeypa
         def transcribe(self, *_args, **_kwargs):
             return Segments(), types.SimpleNamespace(language="ar")
 
-    monkeypatch.setattr(transcription, "_load_model", lambda _name: FakeModel())
+    monkeypatch.setattr(transcription, "_load_model", lambda _name, *_a: FakeModel())
 
     with pytest.raises(transcription.TranscriptionCancelled):
         transcription.transcribe_video_file(video, stop_event=stop_event)
@@ -236,7 +236,7 @@ def test_two_transcriptions_do_not_share_the_model_concurrently(tmp_path, monkey
                 state["active"] -= 1
             return iter([types.SimpleNamespace(text="نص")]), types.SimpleNamespace(language="ar")
 
-    monkeypatch.setattr(transcription, "_load_model", lambda _name: FakeModel())
+    monkeypatch.setattr(transcription, "_load_model", lambda _name, *_a: FakeModel())
     threads = [
         threading.Thread(target=transcription.transcribe_video_file, args=(video,))
         for _ in range(2)

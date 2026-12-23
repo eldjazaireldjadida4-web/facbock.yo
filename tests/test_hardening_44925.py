@@ -523,7 +523,7 @@ def test_transcription_aborts_after_model_load_when_stopped(tmp_path: Path, monk
             transcribe_called.append(True)
             return iter([SimpleNamespace(text="should not run")]), SimpleNamespace(language="ar")
 
-    monkeypatch.setattr(transcription, "_load_model", lambda _size: FakeModel())
+    monkeypatch.setattr(transcription, "_load_model", lambda _size, *_a: FakeModel())
 
     with pytest.raises(transcription.TranscriptionCancelled):
         transcription.transcribe_video_file(video, stop_event=stop_event)

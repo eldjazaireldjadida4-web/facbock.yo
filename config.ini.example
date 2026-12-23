@@ -144,6 +144,8 @@ STYLE = احترافي متوازن
 TRANSCRIBE_LOCAL = false
 # tiny أو base أو small؛ لا تُنزّل أوزان النموذج إلا عند أول استخدام.
 TRANSCRIPTION_MODEL = base
+# auto يختار CUDA إن توفرت وإلا CPU؛ أو cpu / cuda صراحة.
+TRANSCRIPTION_DEVICE = auto
 
 [SAFETY]
 # مراجعة نصية اختيارية عبر أداة OUSSAMA Cutter المحلية. لا تفعّلها قبل مراجعة إعدادات مزوّد AI فيها.
