@@ -1,12 +1,12 @@
 ; Inno Setup script for facbock.yo (FB → YouTube Uploader Pro).
 ; Compile on Windows after building the bundle (build_windows.bat):
-;   "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" /DAppVersion=4.49.58 installer\facbock-yo.iss
+;   "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" /DAppVersion=4.49.59 installer\facbock-yo.iss
 ; or let the GitHub release workflow do it (.github/workflows/release.yml).
 ; The version is passed in with /DAppVersion; the default below must stay
 ; in sync with version.py (tests/test_packaging.py enforces this).
 
 #ifndef AppVersion
-  #define AppVersion "4.49.58"
+  #define AppVersion "4.49.59"
 #endif
 #define AppName "facbock.yo — FB to YouTube Uploader Pro"
 #define AppPublisher "eldjazaireldjadida4-web"
@@ -65,6 +65,15 @@ Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueName: 
 
 [Run]
 Filename: "{app}\facbock-yo.exe"; Description: "Launch facbock.yo"; Flags: postinstall nowait skipifsilent unchecked
+
+[UninstallRun]
+; Remove the logon scheduled task created by enable_auto_start.ps1, so
+; uninstalling does not leave Windows trying to start a deleted program
+; at every sign-in. schtasks returns a nonzero exit code when the task
+; does not exist (auto-start was never enabled); Inno Setup does not
+; fail or abort the uninstall on a nonzero [UninstallRun] exit code, so
+; this cleanup is best-effort and safe when the task is absent.
+Filename: "{sys}\schtasks.exe"; Parameters: "/Delete /TN ""FB-YouTube-Uploader"" /F"; Flags: runhidden
 
 [Code]
 { After an upgrade the installer closes the running bridge to replace

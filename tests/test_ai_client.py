@@ -5,7 +5,7 @@ import io
 import json
 import urllib.error
 import urllib.request
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import ai_client
@@ -98,7 +98,7 @@ def test_rotation_skips_quota_exhausted_key(monkeypatch, tmp_path):
         "نص", "gemini-2.5-flash", keys_file, _read_json, write_json,
         harden=harden)
     assert text == "جواب"
-    assert updated[0]["exhausted_until"] > datetime.now().isoformat(timespec="seconds")
+    assert datetime.fromisoformat(updated[0]["exhausted_until"]) > datetime.now(timezone.utc)
     assert "نفاد الحصة" in updated[0]["last_error"]
     assert updated[1]["exhausted_until"] == ""
     assert len(writes) == 1
@@ -122,7 +122,7 @@ def test_invalid_key_marked_and_rotates(monkeypatch, tmp_path):
         log_cb=logs.append)
 
     assert text == "تمام"
-    assert updated[0]["exhausted_until"] > datetime.now().isoformat(timespec="seconds")
+    assert datetime.fromisoformat(updated[0]["exhausted_until"]) > datetime.now(timezone.utc)
     assert "غير صالح" in updated[0]["last_error"]
     assert any("غير صالح" in message for message in logs)
 

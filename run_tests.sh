@@ -39,8 +39,15 @@ if ! grep -qE '[0-9]+ (passed|failed|error)' "$pytest_out"; then
     exit 3
 fi
 rm -f "$pytest_out"
+echo "Running ruff..."
+ruff_status=0
+.venv/bin/python -m ruff check . || ruff_status=$?
 if [ "$status" -ne 0 ]; then
     echo "Some tests failed; see the output above." >&2
     exit "$status"
+fi
+if [ "$ruff_status" -ne 0 ]; then
+    echo "Ruff failed; see the output above." >&2
+    exit "$ruff_status"
 fi
 echo "All tests passed."

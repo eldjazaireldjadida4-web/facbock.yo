@@ -13,9 +13,10 @@ if [ ! -x ".venv/bin/python" ]; then
   python3 -m venv .venv
 fi
 .venv/bin/python -m pip install --upgrade pip
-.venv/bin/python -m pip install -r requirements-lock.txt
+.venv/bin/python -m pip install -r requirements.txt
 if [ ! -f config.ini ]; then
   cp config.ini.example config.ini
 fi
 chmod 600 config.ini
+printf '%s\n' "ملاحظة: التفريغ الصوتي المحلي اختياري ولم يُثبَّت؛ لتفعيله ثبّت requirements-transcribe.txt داخل البيئة الافتراضية."
 printf '%s\n' "اكتمل التثبيت. أضف ملف Google OAuth، ثم شغّل ./run_gui.sh مرة واحدة لتسجيل الدخول. بعده شغّل ./run_automation.sh --preflight للتحقق قبل التشغيل الآلي."

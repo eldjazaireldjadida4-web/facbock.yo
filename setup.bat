@@ -27,10 +27,11 @@ if not exist ".venv\Scripts\python.exe" (
 )
 .venv\Scripts\python.exe -m pip install --upgrade pip
 if errorlevel 1 exit /b 1
-.venv\Scripts\python.exe -m pip install -r requirements-lock.txt
+.venv\Scripts\python.exe -m pip install -r requirements.txt
 if errorlevel 1 exit /b 1
 if not exist "config.ini" copy /y "config.ini.example" "config.ini" >nul
 if errorlevel 1 exit /b 1
 
+echo ملاحظة: التفريغ الصوتي المحلي اختياري ولم يُثبَّت؛ لتفعيله ثبّت requirements-transcribe.txt داخل البيئة الافتراضية.
 echo اكتمل التثبيت. أضف ملف Google OAuth، ثم شغّل run_gui.bat مرة واحدة لتسجيل الدخول. بعد ذلك شغّل run_automation.bat --preflight.
 exit /b 0

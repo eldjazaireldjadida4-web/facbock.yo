@@ -1,6 +1,6 @@
 """
 ╔══════════════════════════════════════════════════════════════╗
-║   FB → YouTube Uploader  v4.49.58 PRO — Reliable Core      ║
+║   FB → YouTube Uploader  v4.49.59 PRO — Reliable Core      ║
 ║   سجل رفع آمن • سحب أوضح • إعدادات اعتماديات موحّدة         ║
 ╚══════════════════════════════════════════════════════════════╝
 """
@@ -7327,6 +7327,10 @@ class App:
             "privacy": self.priv_var.get(),
             "dry_run": dry_run,
             "dry_run_limit": _config_int("SETTINGS", "DRY_RUN_LIMIT", DEFAULT_DRY_RUN_LIMIT),
+            "failed_max_age_days": _bounded_int(
+                _config_int("SETTINGS", "FAILED_MAX_AGE_DAYS",
+                            FAILED_QUEUE_MAX_AGE_DAYS),
+                FAILED_QUEUE_MAX_AGE_DAYS, 0, 3650),
             "shorts_first": _config_bool("SETTINGS", "SHORTS_FIRST", True),
             "queue_alert_threshold": _queue_alert_threshold(),
             "content_review_enabled": content_review_enabled,
@@ -10076,6 +10080,11 @@ def build_cli_settings(cfg=None):
     accounts = load_accounts()
     return {
         "account": g("SETTINGS", "ACCOUNT", accounts[0] if accounts else "account1"),
+        "video_directory": _app_path(
+            g("SETTINGS", "VIDEO_DIRECTORY", "videos/").strip() or "videos/"),
+        "client_secrets_file": _app_path(
+            g("SETTINGS", "CLIENT_SECRETS_FILE", "client_secrets.json").strip()
+            or "client_secrets.json"),
         "headless": True,
         "remove_tags": gb("SETTINGS", "REMOVE_TAGS", gb("STUDIO", "REMOVE_TAGS", False)),
         "extra_description": g("STUDIO", "EXTRA_DESCRIPTION", ""),
@@ -10863,52 +10872,70 @@ def run_history_report(print_fn=print, history_path=None):
     total = malformed = 0
     status_counts = {}
     id_counts = {}
+    # أحدث (حالة، عنوان) لكل youtube_id لعدّ عناوين العدّادات في
+    # المرور نفسه، بنفس دلالات find_counter_title_uploads تماماً:
+    # الحالات uploaded/retitled/uploaded_reconciled فقط، والأحدث
+    # يفوز فإعادة عنونة لاحقة تُخرج الفيديو من العدّ.
+    latest_counter = {}
     oldest = newest = None  # (datetime naive UTC, النص الأصلي)
-    lines = []
     for candidate in _history_paths(path):
         try:
-            with open(candidate, encoding="utf-8", errors="replace") as source:
-                lines.extend(source.readlines())
+            source = open(candidate, encoding="utf-8", errors="replace")
         except OSError:
             continue
-    for line in lines:
-        if not line.strip():
-            continue
-        total += 1
-        try:
-            record = json.loads(line)
-        except (ValueError, TypeError, RecursionError):
-            malformed += 1
-            continue
-        if not isinstance(record, dict):
-            malformed += 1
-            continue
-        raw_status = record.get("status")
-        status = (raw_status.strip() if isinstance(raw_status, str)
-                  else "") or "(بلا حالة)"
-        status = _clean_print(status, 80)
-        status_counts[status] = status_counts.get(status, 0) + 1
-        raw_id = record.get("youtube_id")
-        youtube_id = raw_id.strip() if isinstance(raw_id, str) else ""
-        if youtube_id and re.fullmatch(r"[A-Za-z0-9_-]{3,20}", youtube_id):
-            id_counts[youtube_id] = id_counts.get(youtube_id, 0) + 1
-        raw_ts = record.get("ts")
-        raw_ts = raw_ts.strip() if isinstance(raw_ts, str) else ""
-        if raw_ts:
-            try:
-                parsed = datetime.fromisoformat(
-                    raw_ts.replace("Z", "+00:00"))
-            except ValueError:
-                parsed = None
-            if parsed is not None:
-                if parsed.tzinfo is not None:
-                    parsed = parsed.astimezone(
-                        timezone.utc).replace(tzinfo=None)
-                if oldest is None or parsed < oldest[0]:
-                    oldest = (parsed, raw_ts)
-                if newest is None or parsed > newest[0]:
-                    newest = (parsed, raw_ts)
-    counter = len(find_counter_title_uploads(path))
+        with source:
+            for line in source:
+                if not line.strip():
+                    continue
+                total += 1
+                try:
+                    record = json.loads(line)
+                except (ValueError, TypeError, RecursionError):
+                    malformed += 1
+                    continue
+                if not isinstance(record, dict):
+                    malformed += 1
+                    continue
+                raw_status = record.get("status")
+                status = (raw_status.strip() if isinstance(raw_status, str)
+                          else "") or "(بلا حالة)"
+                status = _clean_print(status, 80)
+                status_counts[status] = status_counts.get(status, 0) + 1
+                raw_id = record.get("youtube_id")
+                youtube_id = raw_id.strip() if isinstance(raw_id, str) else ""
+                if youtube_id and re.fullmatch(
+                        r"[A-Za-z0-9_-]{3,20}", youtube_id):
+                    id_counts[youtube_id] = id_counts.get(youtube_id, 0) + 1
+                counter_id = str(record.get("youtube_id") or "").strip()
+                counter_status = str(
+                    record.get("status") or "").strip().lower()
+                if counter_id and re.fullmatch(
+                        r"[A-Za-z0-9_-]{3,20}", counter_id) \
+                        and counter_status in (
+                            "uploaded", "retitled",
+                            "uploaded_reconciled"):
+                    latest_counter[counter_id] = (
+                        counter_status,
+                        str(record.get("title") or ""))
+                raw_ts = record.get("ts")
+                raw_ts = raw_ts.strip() if isinstance(raw_ts, str) else ""
+                if raw_ts:
+                    try:
+                        parsed = datetime.fromisoformat(
+                            raw_ts.replace("Z", "+00:00"))
+                    except ValueError:
+                        parsed = None
+                    if parsed is not None:
+                        if parsed.tzinfo is not None:
+                            parsed = parsed.astimezone(
+                                timezone.utc).replace(tzinfo=None)
+                        if oldest is None or parsed < oldest[0]:
+                            oldest = (parsed, raw_ts)
+                        if newest is None or parsed > newest[0]:
+                            newest = (parsed, raw_ts)
+    counter = sum(
+        1 for counter_status, title in latest_counter.values()
+        if counter_status != "retitled" and is_generic_title(title))
     duplicates = {vid: count for vid, count in id_counts.items()
                   if count > 1}
     extra = sum(count - 1 for count in duplicates.values())

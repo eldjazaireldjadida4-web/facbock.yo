@@ -40,6 +40,7 @@ Design (see docs/packaging.md for the full rationale):
 """
 
 import re
+import sys
 from pathlib import Path
 
 from PyInstaller.utils.hooks import collect_data_files
@@ -53,6 +54,74 @@ _VERSION_RE = re.compile(r'APP_VERSION\s*=\s*"([^"]+)"')
 APP_VERSION = _VERSION_RE.search(
     (SPEC_DIR / "version.py").read_text(encoding="utf-8")
 ).group(1)
+
+# Windows version resource (VSVersionInfo) for the EXEs, generated from
+# APP_VERSION so Explorer/Properties show the real release instead of a
+# blank version. Guarded by platform: the version= EXE parameter is only
+# meaningful on Windows, and on Linux (or if the PyInstaller win32
+# helpers are unavailable) the helper returns None and the build is
+# exactly as before. No icon: the project has no icon asset, and none
+# is invented here.
+if sys.platform == "win32":
+    try:
+        from PyInstaller.utils.win32.versioninfo import (
+            FixedFileInfo,
+            StringFileInfo,
+            StringStruct,
+            StringTable,
+            VarFileInfo,
+            VarStruct,
+            VSVersionInfo,
+        )
+    except Exception:  # pragma: no cover - Windows build without helpers
+        VSVersionInfo = None
+else:
+    VSVersionInfo = None
+
+
+def _version_tuple(version):
+    parts = []
+    for piece in str(version).split("."):
+        digits = "".join(ch for ch in piece if ch.isdigit())
+        parts.append(int(digits) if digits else 0)
+    return tuple((parts + [0, 0, 0, 0])[:4])
+
+
+def _windows_version_info(exe_name, description):
+    """VSVersionInfo for one EXE, or None off Windows / without helpers."""
+    if VSVersionInfo is None:
+        return None
+    file_version = _version_tuple(APP_VERSION)
+    return VSVersionInfo(
+        ffi=FixedFileInfo(
+            filevers=file_version,
+            prodvers=file_version,
+            mask=0x3F,
+            flags=0x0,
+            OS=0x40004,
+            fileType=0x1,
+            subtype=0x0,
+            date=(0, 0),
+        ),
+        kids=[
+            StringFileInfo([
+                StringTable("040904B0", [
+                    StringStruct(
+                        "CompanyName", "eldjazaireldjadida4-web"),
+                    StringStruct("FileDescription", description),
+                    StringStruct("FileVersion", APP_VERSION),
+                    StringStruct("InternalName", exe_name),
+                    StringStruct("OriginalFilename", exe_name + ".exe"),
+                    StringStruct(
+                        "ProductName",
+                        "facbock.yo \u2014 FB to YouTube Uploader Pro"),
+                    StringStruct("ProductVersion", APP_VERSION),
+                ]),
+            ]),
+            VarFileInfo([VarStruct("Translation", [1033, 1200])]),
+        ],
+    )
+
 
 # Optional local-transcription stack: imported lazily by
 # local_transcription._load_model and cleanly reported as missing.
@@ -135,6 +204,7 @@ exe_main = EXE(
     [],
     exclude_binaries=True,
     name="facbock-yo",
+    version=_windows_version_info("facbock-yo", "FB to YouTube Uploader Pro"),
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
@@ -153,6 +223,7 @@ exe_doctor = EXE(
     [],
     exclude_binaries=True,
     name="facbock-yo-doctor",
+    version=_windows_version_info("facbock-yo-doctor", "facbock.yo readiness checker (doctor)"),
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
@@ -171,6 +242,7 @@ exe_automation = EXE(
     [],
     exclude_binaries=True,
     name="facbock-yo-automation",
+    version=_windows_version_info("facbock-yo-automation", "facbock.yo automation setup tool"),
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
